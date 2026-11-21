@@ -1,0 +1,330 @@
+//! Minimal threaded HTTP/1.1 server and a curl-backed HTTP client (HTTPS, multipart, SMTP).
+use crate::util;
+use std::collections::HashMap;
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::process::Command;
+use std::sync::Arc;
+use std::time::Duration;
+
+pub struct Request {
+    pub method: String,
+    pub path: String,
+    pub query: HashMap<String, String>,
+    pub headers: HashMap<String, String>,
+    pub body: Vec<u8>,
+    pub peer: String,
+}
+impl Request {
+    pub fn q(&self, k: &str) -> Option<&str> { self.query.get(k).map(|s| s.as_str()) }
+    pub fn header(&self, k: &str) -> Option<&str> { self.headers.get(&k.to_ascii_lowercase()).map(|s| s.as_str()) }
+    pub fn cookie(&self, k: &str) -> Option<String> {
+        self.header("cookie")?.split(';').filter_map(|c| c.trim().split_once('=')).find(|(n, _)| *n == k).map(|(_, v)| v.to_string())
+    }
+    pub fn is_lan(&self) -> bool {
+        let ip = self.peer.rsplit_once(':').map(|x| x.0).unwrap_or(&self.peer).trim_matches(|c| c == '[' || c == ']');
+        ip.starts_with("127.") || ip.starts_with("10.") || ip.starts_with("192.168.") || ip == "::1"
+            || (ip.starts_with("172.") && ip.split('.').nth(1).and_then(|x| x.parse::<u8>().ok()).map(|x| (16..32).contains(&x)).unwrap_or(false))
+    }
+}
+
+pub type Streamer = Box<dyn FnOnce(&mut TcpStream) + Send>;
+pub enum Body { Bytes(Vec<u8>), Stream(Streamer) }
+pub struct Response { pub status: u16, pub ctype: String, pub headers: Vec<(String, String)>, pub body: Body }
+impl Response {
+    pub fn new(status: u16, ctype: &str, body: impl Into<Vec<u8>>) -> Self { Response { status, ctype: ctype.into(), headers: vec![], body: Body::Bytes(body.into()) } }
+    pub fn json(j: &crate::json::Json) -> Self { Self::new(200, "application/json", j.dump()) }
+    pub fn text(s: &str) -> Self { Self::new(200, "text/plain; charset=utf-8", s) }
+    pub fn not_found() -> Self { Self::new(404, "text/plain", "not found") }
+    pub fn header(mut self, k: &str, v: &str) -> Self { self.headers.push((k.into(), v.into())); self }
+}
+
+fn reason(c: u16) -> &'static str { match c { 200 => "OK", 206 => "Partial Content", 302 => "Found", 400 => "Bad Request", 401 => "Unauthorized", 403 => "Forbidden", 404 => "Not Found", _ => "Error" } }
+
+pub fn serve(addr: &str, handler: Arc<dyn Fn(Request) -> Response + Send + Sync>) -> std::io::Result<()> {
+    let l = TcpListener::bind(addr)?;
+    for s in l.incoming().flatten() {
+        let h = handler.clone();
+        std::thread::spawn(move || { let _ = handle(s, h); });
+    }
+    Ok(())
+}
+
+fn parse_query(q: &str, m: &mut HashMap<String, String>) {
+    for kv in q.split('&').filter(|s| !s.is_empty()) {
+        let (k, v) = kv.split_once('=').unwrap_or((kv, ""));
+        m.insert(util::url_decode(k), util::url_decode(v));
+    }
+}
+
+fn handle(mut s: TcpStream, h: Arc<dyn Fn(Request) -> Response + Send + Sync>) -> std::io::Result<()> {
+    s.set_read_timeout(Some(Duration::from_secs(30)))?;
+    let peer = s.peer_addr().map(|a| a.to_string()).unwrap_or_default();
+    let mut r = BufReader::new(s.try_clone()?);
+    loop {
+        let mut line = String::new();
+        if r.read_line(&mut line)? == 0 { return Ok(()) }
+        let mut parts = line.split_whitespace();
+        let (method, target) = (parts.next().unwrap_or("").to_string(), parts.next().unwrap_or("/").to_string());
+        let mut headers = HashMap::new();
+        loop {
+            let mut hl = String::new(); r.read_line(&mut hl)?;
+            let hl = hl.trim_end(); if hl.is_empty() { break }
+            if let Some((k, v)) = hl.split_once(':') { headers.insert(k.trim().to_ascii_lowercase(), v.trim().to_string()); }
+        }
+        let len: usize = headers.get("content-length").and_then(|v| v.parse().ok()).unwrap_or(0);
+        let mut body = vec![0; len.min(64 << 20)]; r.read_exact(&mut body)?;
+        if headers.get("transfer-encoding").map(|t| t.to_ascii_lowercase().contains("chunked")).unwrap_or(false) {
+            // e.g. cameras pushing events: <hex size>\r\n<data>\r\n … 0\r\n\r\n
+            loop {
+                let mut sz = String::new(); r.read_line(&mut sz)?;
+                let n = usize::from_str_radix(sz.trim().split(';').next().unwrap_or("0"), 16).unwrap_or(0);
+                if n == 0 { let mut end = String::new(); let _ = r.read_line(&mut end); break }
+                if body.len() + n > 64 << 20 { break }
+                let mut chunk = vec![0; n]; r.read_exact(&mut chunk)?; body.extend_from_slice(&chunk);
+                let mut crlf = [0u8; 2]; r.read_exact(&mut crlf)?;
+            }
+        }
+        let (path, qs) = target.split_once('?').unwrap_or((&target, ""));
+        let mut query = HashMap::new(); parse_query(qs, &mut query);
+        if headers.get("content-type").map(|c| c.starts_with("application/x-www-form-urlencoded")).unwrap_or(false) { parse_query(&String::from_utf8_lossy(&body), &mut query); }
+        let keep = headers.get("connection").map(|c| !c.eq_ignore_ascii_case("close")).unwrap_or(true);
+        let req = Request { method, path: util::url_decode(path), query, headers, body, peer: peer.clone() };
+        let resp = h(req);
+        let mut head = format!("HTTP/1.1 {} {}\r\nContent-Type: {}\r\nAccess-Control-Allow-Origin: *\r\nCache-Control: no-cache\r\n", resp.status, reason(resp.status), resp.ctype);
+        for (k, v) in &resp.headers { head += &format!("{k}: {v}\r\n"); }
+        match resp.body {
+            Body::Bytes(b) => {
+                head += &format!("Content-Length: {}\r\n{}\r\n", b.len(), if keep { "" } else { "Connection: close\r\n" });
+                s.write_all(head.as_bytes())?; s.write_all(&b)?; s.flush()?;
+                if !keep { return Ok(()) }
+            }
+            Body::Stream(f) => { head += "Connection: close\r\n\r\n"; s.write_all(head.as_bytes())?; s.set_read_timeout(None)?; f(&mut s); return Ok(()) }
+        }
+    }
+}
+
+/// Outgoing request via the system `curl` (bundled with Windows 10+, macOS, most Linux).
+pub struct Client { pub curl: String }
+/// Where the SMTP conversation of every email is written (data/email.log, newest at the end, kept short).
+pub static MAIL_LOG: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
+pub struct ClientReq<'a> {
+    pub method: &'a str, pub url: &'a str,
+    pub headers: Vec<(String, String)>,
+    pub body: Option<Vec<u8>>,
+    pub form: Vec<(String, String)>,       // -F name=value
+    pub files: Vec<(String, std::path::PathBuf)>, // -F name=@path
+    pub timeout_s: u32,
+    pub auth: Option<(String, String)>, // HTTP Basic/Digest (curl --anyauth), needed for Axis VAPIX
+}
+impl<'a> ClientReq<'a> {
+    pub fn new(method: &'a str, url: &'a str) -> Self { ClientReq { method, url, headers: vec![], body: None, form: vec![], files: vec![], timeout_s: 20, auth: None } }
+}
+impl Client {
+    pub fn send(&self, r: ClientReq) -> Result<(u16, Vec<u8>), String> {
+        let mut c = Command::new(&self.curl);
+        c.args(["-sS", "-X", r.method, "--max-time", &r.timeout_s.to_string(), "-w", "\n%{http_code}"]);
+        if let Some((u, p)) = &r.auth { c.args(["--anyauth", "-u", &format!("{u}:{p}")]); }
+        if r.url.starts_with("https") && r.headers.iter().any(|(k, v)| k == "X-Insecure" && v == "1") { c.arg("-k"); }
+        if let Ok(ca) = std::env::var("CURL_CA_BUNDLE") { c.args(["--cacert", &ca]); }
+        for (k, v) in &r.headers { c.arg("-H").arg(format!("{k}: {v}")); }
+        for (k, v) in &r.form { c.arg("-F").arg(format!("{k}={v}")); }
+        for (k, p) in &r.files { c.arg("-F").arg(format!("{k}=@{}", p.display())); }
+        let mut tmp = None;
+        if let Some(b) = &r.body {
+            let p = std::env::temp_dir().join(format!("irisrs_body_{}", util::rand_hex(10)));
+            std::fs::write(&p, b).map_err(|e| e.to_string())?;
+            c.arg("--data-binary").arg(format!("@{}", p.display())); tmp = Some(p);
+        }
+        c.arg(r.url);
+        let out = c.output().map_err(|e| format!("curl: {e}"));
+        if let Some(p) = tmp { let _ = std::fs::remove_file(p); }
+        let out = out?;
+        if !out.status.success() && out.stdout.is_empty() { return Err(String::from_utf8_lossy(&out.stderr).trim().to_string()) }
+        let mut b = out.stdout;
+        let pos = b.iter().rposition(|&x| x == b'\n').unwrap_or(0);
+        let code = String::from_utf8_lossy(&b[pos..]).trim().parse().unwrap_or(0);
+        b.truncate(pos);
+        Ok((code, b))
+    }
+    pub fn get(&self, url: &str) -> Result<(u16, Vec<u8>), String> { self.send(ClientReq::new("GET", url)) }
+    /// Send mail via curl's SMTP support.
+    pub fn smtp(&self, url: &str, user: &str, pass: &str, from: &str, to: &str, subject: &str, body: &str, attach: Option<&std::path::Path>) -> Result<String, String> {
+        let url = smtp_url(url)?; let url = url.as_str();
+        // envelope sender must be a bare address ("IrisRS <cams@x.com>" → cams@x.com); fall back to the login name
+        let from_addr = { let f = if from.trim().is_empty() { user } else { from }; f.rsplit_once('<').map(|x| x.1.trim_end_matches('>').trim()).unwrap_or(f.trim()).to_string() };
+        if from_addr.is_empty() { return Err("no From address set (System settings → Notifications → Email)".into()) }
+        let rcpts: Vec<String> = to.split([',', ';']).map(|r| { let r = r.trim(); r.rsplit_once('<').map(|x| x.1.trim_end_matches('>').trim()).unwrap_or(r).to_string() }).filter(|r| r.contains('@')).collect();
+        if rcpts.is_empty() { return Err("no valid recipient address".into()) }
+        let from = if from.trim().is_empty() { from_addr.as_str() } else { from };
+        let boundary = format!("b{}", util::rand_hex(16));
+        let mut msg = format!("From: {from}\r\nTo: {to}\r\nSubject: {subject}\r\nMIME-Version: 1.0\r\nContent-Type: multipart/mixed; boundary={boundary}\r\n\r\n--{boundary}\r\nContent-Type: text/plain; charset=utf-8\r\n\r\n{body}\r\n");
+        if let Some(p) = attach { if let Ok(d) = std::fs::read(p) {
+            msg += &format!("--{boundary}\r\nContent-Type: image/jpeg\r\nContent-Transfer-Encoding: base64\r\nContent-Disposition: attachment; filename=\"alert.jpg\"\r\n\r\n");
+            for ch in util::b64(&d).as_bytes().chunks(76) { msg += std::str::from_utf8(ch).unwrap(); msg += "\r\n"; }
+        }}
+        msg += &format!("--{boundary}--\r\n");
+        let p = std::env::temp_dir().join(format!("irisrs_mail_{}", util::rand_hex(8)));
+        std::fs::write(&p, msg).map_err(|e| e.to_string())?;
+        let mut c = Command::new(&self.curl);
+        // smtps:// = TLS from the start; smtp:// = STARTTLS when the server offers it (plain for local relays)
+        c.args(["-sS", "--connect-timeout", "15", "--max-time", "60", if url.starts_with("smtps://") { "--ssl-reqd" } else { "--ssl" }, "--url", url, "--mail-from", &from_addr]);
+        for rc in &rcpts { c.args(["--mail-rcpt", rc]); }
+        if !user.is_empty() { c.args(["--user", &format!("{user}:{pass}")]); }
+        c.arg("-T").arg(&p).arg("-v");
+        let out = c.output().map_err(|e| e.to_string());
+        let _ = std::fs::remove_file(&p);
+        let out = out?;
+        // conversation with the mail server, password lines hidden
+        let err = String::from_utf8_lossy(&out.stderr).to_string();
+        let convo: Vec<String> = err.lines().filter(|l| (l.starts_with("< ") || l.starts_with("> ") || l.starts_with("* ") || l.starts_with("curl:")) && !l.contains("proxy env") && !l.contains("no_proxy"))
+            .map(|l| if l.to_ascii_uppercase().contains("AUTH ") || (l.starts_with("> ") && !l[2..].contains(' ') && l.len() > 12) { "> [login hidden]".to_string() } else { l.to_string() }).collect();
+        if let Some(path) = MAIL_LOG.get() {
+            let old = std::fs::read_to_string(path).unwrap_or_default();
+            let keep: String = old.lines().rev().take(1500).collect::<Vec<_>>().into_iter().rev().map(|l| format!("{l}\n")).collect();
+            let _ = std::fs::write(path, format!("{keep}===== {} {url} to {} =====\n{}\n", util::fmt_time(util::now()), rcpts.join(", "), convo.join("\n")));
+        }
+        // the mail server's last answer says what happened ("250 OK id=…", "550 sender not verified", …)
+        let last = convo.iter().rev().find(|l| l.starts_with("< ") && l[2..].chars().next().map(|c| c.is_ascii_digit()).unwrap_or(false)).map(|l| l[2..].trim().to_string()).unwrap_or_default();
+        if out.status.success() { Ok(last) } else {
+            let curl_err = err.lines().filter(|l| l.starts_with("curl:")).last().unwrap_or("").to_string();
+            Err(if last.is_empty() || last.starts_with('2') || last.starts_with('3') { curl_err } else { format!("mail server said: {last}  ({curl_err})") })
+        }
+    }
+}
+
+/// Minimal MQTT 3.1.1 publish (QoS 0) over plain TCP.
+pub fn mqtt_publish(host: &str, port: u16, client_id: &str, user: &str, pass: &str, topic: &str, payload: &[u8], retain: bool) -> std::io::Result<()> {
+    fn rl(mut n: usize, o: &mut Vec<u8>) { loop { let mut b = (n % 128) as u8; n /= 128; if n > 0 { b |= 128 } o.push(b); if n == 0 { break } } }
+    fn st(s: &str, o: &mut Vec<u8>) { o.extend_from_slice(&(s.len() as u16).to_be_bytes()); o.extend_from_slice(s.as_bytes()); }
+    let mut s = TcpStream::connect((host, port))?;
+    s.set_read_timeout(Some(Duration::from_secs(5)))?;
+    let mut v = vec![]; st("MQTT", &mut v); v.push(4);
+    let mut flags = 0x02u8; if !user.is_empty() { flags |= 0x80 } if !pass.is_empty() { flags |= 0x40 }
+    v.push(flags); v.extend_from_slice(&30u16.to_be_bytes()); st(client_id, &mut v);
+    if !user.is_empty() { st(user, &mut v) } if !pass.is_empty() { st(pass, &mut v) }
+    let mut pk = vec![0x10]; rl(v.len(), &mut pk); pk.extend(v); s.write_all(&pk)?;
+    let mut ack = [0u8; 4]; s.read_exact(&mut ack)?;
+    if ack[3] != 0 { return Err(std::io::Error::other(format!("mqtt connack {}", ack[3]))) }
+    let mut v = vec![]; st(topic, &mut v); v.extend_from_slice(payload);
+    let mut pk = vec![0x30 | retain as u8]; rl(v.len(), &mut pk); pk.extend(v); s.write_all(&pk)?;
+    s.write_all(&[0xE0, 0])?;
+    Ok(())
+}
+
+// ---------------------------------------------------------------- fast camera requests (PTZ)
+// curl costs a process start plus, with Digest, a second round trip on every call. PTZ commands
+// need to be instant, so plain-HTTP camera calls go straight over a socket and reuse the camera's
+// Digest challenge (nonce) so each command is one round trip.
+
+struct AuthCache { scheme: String, realm: String, nonce: String, qop: String, opaque: String, nc: u32 }
+static AUTH: std::sync::Mutex<Vec<(String, AuthCache)>> = std::sync::Mutex::new(Vec::new());
+
+fn param(h: &str, k: &str) -> String {
+    let key = format!("{k}=");
+    let Some(i) = h.find(&key) else { return String::new() };
+    let r = &h[i + key.len()..];
+    if let Some(r) = r.strip_prefix('"') { r.split('"').next().unwrap_or("").to_string() } else { r.split([',', ' ']).next().unwrap_or("").to_string() }
+}
+
+/// One HTTP request over a fresh socket (plain http only). Returns (status, headers, body).
+fn raw(method: &str, host: &str, port: u16, path: &str, extra: &str, body: &[u8], timeout_s: u64) -> Result<(u16, String, Vec<u8>), String> {
+    use std::io::{Read, Write};
+    use std::net::ToSocketAddrs;
+    let addr = (host, port).to_socket_addrs().map_err(|e| e.to_string())?.next().ok_or("bad address")?;
+    let t = std::time::Duration::from_secs(timeout_s);
+    let mut s = std::net::TcpStream::connect_timeout(&addr, t).map_err(|e| e.to_string())?;
+    let _ = s.set_read_timeout(Some(t)); let _ = s.set_nodelay(true);
+    let req = format!("{method} {path} HTTP/1.1\r\nHost: {host}:{port}\r\nConnection: close\r\nUser-Agent: IrisRS\r\nContent-Length: {}\r\n{extra}\r\n", body.len());
+    s.write_all(req.as_bytes()).and_then(|_| s.write_all(body)).map_err(|e| e.to_string())?;
+    let mut buf = vec![]; let _ = s.read_to_end(&mut buf);
+    let he = buf.windows(4).position(|w| w == b"\r\n\r\n").ok_or("bad response")?;
+    let head = String::from_utf8_lossy(&buf[..he]).to_string();
+    let code = head.split_whitespace().nth(1).and_then(|c| c.parse().ok()).unwrap_or(0);
+    let mut b = buf[he + 4..].to_vec();
+    if head.to_ascii_lowercase().contains("transfer-encoding: chunked") {
+        let mut out = vec![]; let mut rest = &b[..];
+        while let Some(p) = rest.windows(2).position(|w| w == b"\r\n") {
+            let n = usize::from_str_radix(String::from_utf8_lossy(&rest[..p]).trim(), 16).unwrap_or(0);
+            if n == 0 || rest.len() < p + 2 + n { break }
+            out.extend_from_slice(&rest[p + 2..p + 2 + n]); rest = &rest[(p + 4 + n).min(rest.len())..];
+        }
+        b = out;
+    }
+    Ok((code, head, b))
+}
+
+fn auth_header(key: &str, method: &str, uri: &str, user: &str, pass: &str) -> String {
+    let mut g = AUTH.lock().unwrap();
+    let Some((_, a)) = g.iter_mut().find(|x| x.0 == key) else { return String::new() };
+    if a.scheme == "basic" { return format!("Authorization: Basic {}\r\n", util::b64(format!("{user}:{pass}").as_bytes())) }
+    a.nc += 1;
+    let (nc, cnonce) = (format!("{:08x}", a.nc), util::rand_hex(16));
+    let ha1 = util::md5_hex(&format!("{user}:{}:{pass}", a.realm)); let ha2 = util::md5_hex(&format!("{method}:{uri}"));
+    let (resp, q) = if a.qop.split(',').any(|x| x.trim() == "auth") {
+        (util::md5_hex(&format!("{ha1}:{}:{nc}:{cnonce}:auth:{ha2}", a.nonce)), format!(", qop=auth, nc={nc}, cnonce=\"{cnonce}\""))
+    } else { (util::md5_hex(&format!("{ha1}:{}:{ha2}", a.nonce)), String::new()) };
+    let op = if a.opaque.is_empty() { String::new() } else { format!(", opaque=\"{}\"", a.opaque) };
+    format!("Authorization: Digest username=\"{user}\", realm=\"{}\", nonce=\"{}\", uri=\"{uri}\", response=\"{resp}\", algorithm=MD5{q}{op}\r\n", a.realm, a.nonce)
+}
+
+/// Fast camera request: plain HTTP, Basic/Digest with a cached challenge. Falls back to curl for https.
+pub fn fast(client: &Client, method: &str, url: &str, auth: Option<(&str, &str)>, extra_headers: &str, body: &[u8], timeout_s: u64) -> Result<(u16, Vec<u8>), String> {
+    let Some(rest) = url.strip_prefix("http://") else {
+        let mut r = ClientReq::new(method, url); r.timeout_s = timeout_s as u32; if let Some((u, p)) = auth { r.auth = Some((u.into(), p.into())); }
+        if !body.is_empty() { r.body = Some(body.to_vec()); }
+        for l in extra_headers.lines() { if let Some((k, v)) = l.split_once(':') { r.headers.push((k.trim().into(), v.trim().into())); } }
+        return client.send(r)
+    };
+    let (hostport, path) = rest.split_once('/').map(|(h, p)| (h, format!("/{p}"))).unwrap_or((rest, "/".into()));
+    let hostport = hostport.rsplit_once('@').map(|x| x.1).unwrap_or(hostport);
+    let (host, port) = match hostport.rsplit_once(':') { Some((h, p)) if p.parse::<u16>().is_ok() => (h.to_string(), p.parse().unwrap()), _ => (hostport.to_string(), 80) };
+    let key = format!("{host}:{port}");
+    let (user, pass) = auth.unwrap_or(("", ""));
+    for attempt in 0..2 {
+        let ah = if user.is_empty() { String::new() } else { auth_header(&key, method, &path, user, pass) };
+        let (code, head, b) = raw(method, &host, port, &path, &format!("{extra_headers}{ah}"), body, timeout_s)?;
+        if code != 401 || user.is_empty() || attempt == 1 { return Ok((code, b)) }
+        // learn (or refresh) the camera's challenge and retry once
+        let ch = head.lines().find(|l| l.to_ascii_lowercase().starts_with("www-authenticate:")).map(|l| l[17..].trim().to_string()).unwrap_or_default();
+        let scheme = if ch.to_ascii_lowercase().starts_with("digest") { "digest" } else { "basic" };
+        let a = AuthCache { scheme: scheme.into(), realm: param(&ch, "realm"), nonce: param(&ch, "nonce"), qop: param(&ch, "qop"), opaque: param(&ch, "opaque"), nc: 0 };
+        let mut g = AUTH.lock().unwrap(); g.retain(|x| x.0 != key); g.push((key.clone(), a));
+    }
+    Err("authentication failed".into())
+}
+
+
+/// Turn what people type as a mail server into a URL curl sends mail to:
+/// "smtp.gmail.com:587" → smtp://smtp.gmail.com:587, "mail.x.com:465" → smtps://…:465,
+/// "mail.x.com" → smtp://mail.x.com:587, http(s):// is corrected to smtp(s)://.
+pub fn smtp_url(u: &str) -> Result<String, String> {
+    let u = u.trim().trim_end_matches('/');
+    if u.is_empty() { return Err("no mail server set (System settings → Notifications → Email → Server URL)".into()) }
+    let (scheme, rest) = match u.split_once("://") { Some((s, r)) => (s.to_ascii_lowercase(), r.to_string()), None => (String::new(), u.to_string()) };
+    let host_port = rest.split('/').next().unwrap_or("").to_string();
+    let port = host_port.rsplit_once(':').and_then(|(_, p)| p.parse::<u16>().ok());
+    let scheme = match scheme.as_str() {
+        "smtp" | "smtps" => scheme,
+        "" | "http" | "https" => if port == Some(465) || scheme == "https" && port.is_none() { "smtps".into() } else { "smtp".into() },
+        other => return Err(format!("mail server URL must start with smtp:// or smtps:// (not {other}://)")),
+    };
+    let hp = if port.is_none() { format!("{host_port}:{}", if scheme == "smtps" { 465 } else { 587 }) } else { host_port };
+    Ok(format!("{scheme}://{hp}"))
+}
+
+#[cfg(test)]
+mod smtp_tests {
+    use super::smtp_url;
+    #[test]
+    fn smtp_urls() {
+        assert_eq!(smtp_url("smtp.gmail.com:587").unwrap(), "smtp://smtp.gmail.com:587");
+        assert_eq!(smtp_url("mail.x.com:465").unwrap(), "smtps://mail.x.com:465");
+        assert_eq!(smtp_url("mail.x.com").unwrap(), "smtp://mail.x.com:587");
+        assert_eq!(smtp_url("smtps://smtp.gmail.com:465").unwrap(), "smtps://smtp.gmail.com:465");
+        assert_eq!(smtp_url("http://mail.x.com:25/").unwrap(), "smtp://mail.x.com:25");
+        assert_eq!(smtp_url(" 10.0.0.5:25 ").unwrap(), "smtp://10.0.0.5:25");
+        assert!(smtp_url("").is_err());
+        assert!(smtp_url("ftp://x").is_err());
+    }
+}

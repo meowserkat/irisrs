@@ -1,0 +1,130 @@
+//! Shared application state.
+use crate::db::Db;
+use crate::http::Client;
+use crate::json::Json;
+use crate::util;
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
+use std::sync::mpsc::Sender;
+use std::sync::{Arc, Mutex, RwLock};
+
+pub enum CamCmd { Trigger(String), RecStart, RecStop, RecToggle, Snapshot, Reset, Analyze }
+
+#[derive(Default)]
+pub struct CamStatus {
+    pub online: bool,
+    pub fps: f32,
+    pub motion_level: f32,
+    pub zones: String,
+    pub error: String,
+    pub frames: u64,
+    pub restarts: u32,
+    pub clip: String,
+    pub last_alert: i64,
+    pub rec_error: String, // last recording failure (empty = recording fine)
+    pub rec_sub: bool,     // recording fell back to the secondary stream
+}
+
+pub struct CamState {
+    pub short: String,
+    pub triggered: AtomicBool,
+    pub recording: AtomicBool,
+    pub manual_rec: AtomicBool,
+    pub paused_until: AtomicI64,
+    pub override_profile: AtomicI64, // 0 = follow global
+    pub status: Mutex<CamStatus>,
+    pub tx: Mutex<Option<Sender<CamCmd>>>,
+    pub stop: AtomicBool,
+}
+impl CamState {
+    pub fn new(short: &str) -> Self {
+        CamState { short: short.into(), triggered: false.into(), recording: false.into(), manual_rec: false.into(), paused_until: 0.into(), override_profile: 0.into(), status: Default::default(), tx: Mutex::new(None), stop: false.into() }
+    }
+    pub fn send(&self, c: CamCmd) -> bool { self.tx.lock().unwrap().as_ref().map(|t| t.send(c).is_ok()).unwrap_or(false) }
+}
+
+pub struct Session { pub user: String, pub admin: bool, pub last: i64, pub challenge: bool }
+
+pub struct App {
+    pub cfg: RwLock<Json>,
+    pub cfg_path: PathBuf,
+    pub db: Db,
+    pub data: PathBuf,
+    pub cams: RwLock<HashMap<String, Arc<CamState>>>,
+    pub sessions: Mutex<HashMap<String, Session>>,
+    pub client: Client,
+    pub started: i64,
+    pub hold_profile: AtomicI64, // >0 = profile held (schedule ignored)
+}
+
+impl App {
+    pub fn cfg(&self) -> Json { self.cfg.read().unwrap().clone() }
+    /// Camera configuration with "Inherit from system" recording settings resolved.
+    pub fn cam_cfg(&self, short: &str) -> Option<Json> {
+        let g = self.cfg.read().unwrap();
+        let mut c = g.get("cameras").arr().iter().find(|c| c.get("short").str() == Some(short)).cloned()?;
+        if c.get("record").get("inherit").b(false) {
+            let mut r = c.get("record").clone();
+            for k in ["mode", "cleanup_days", "pre_event_s", "post_event_s", "audio", "manual_minutes", "redundant"] { let v = g.get("recording").get(k); if !v.is_null() { r.set(k, v.clone()); } }
+            c.set("record", r);
+        }
+        // motion notifications: "inherit" (default) uses System settings → Notifications
+        if c.get("motion_notify").get("inherit").b(true) { let mut t = g.get("motion_notify").clone(); if t.is_null() { t = Json::obj(); } t.set("inherit", true); c.set("motion_notify", t); }
+        // date & time stamp: "inherit" (default) uses System settings → Camera defaults
+        if c.get("timestamp").get("inherit").b(true) { let mut t = g.get("timestamp").clone(); if t.is_null() { t = Json::obj(); } t.set("inherit", true); c.set("timestamp", t); }
+        Some(c)
+    }
+    /// Raw stored camera configuration (what the settings page edits).
+    pub fn cam_cfg_raw(&self, short: &str) -> Option<Json> { self.cfg.read().unwrap().get("cameras").arr().iter().find(|c| c.get("short").str() == Some(short)).cloned() }
+    pub fn cam(&self, short: &str) -> Option<Arc<CamState>> { self.cams.read().unwrap().get(short).cloned() }
+    pub fn save_cfg(&self) { let _ = crate::config::save(&self.cfg_path, &self.cfg.read().unwrap()); }
+    /// Resolve ffmpeg: configured path, then next to irisrs.exe (portable), then ./bin, then PATH.
+    pub fn ffmpeg(&self) -> String { find_ffmpeg(&self.cfg.read().unwrap().get("ffmpeg").s("")) }
+    /// <folder>/<camera>/<YYYY-MM-DD>/ for recordings, snapshots and alerts.
+    pub fn cam_dir(&self, folder: &str, cam: &str, ts: i64) -> PathBuf {
+        let p = self.folder(folder).join(cam).join(util::fmt_date(ts));
+        let _ = std::fs::create_dir_all(&p); p
+    }
+    pub fn log(&self, level: i64, src: &str, msg: &str) { crate::db::log(&self.db, level, src, msg) }
+    pub fn profile(&self) -> i64 { self.cfg.read().unwrap().get("profile").i(1) }
+    pub fn shield(&self) -> bool { self.cfg.read().unwrap().get("shield").b(true) }
+    pub fn live_dir(&self) -> PathBuf { self.data.join("live") }
+    /// Recordings root (chosen in Settings, default C:\irisrs_recordings).
+    pub fn recordings_root(&self) -> PathBuf { let r = self.cfg.read().unwrap().get("recordings_root").s(""); PathBuf::from(if r.trim().is_empty() { crate::config::default_recordings_root() } else { r }) }
+    /// Path of a storage area: its own path if set, otherwise a sub-folder of the recordings root.
+    pub fn folder(&self, name: &str) -> PathBuf {
+        let set = self.cfg.read().unwrap().get("storage").get(name).get("path").s("");
+        let p = if set.trim().is_empty() { let sub = crate::config::storage_subdir(name); if sub.is_empty() { self.recordings_root() } else { self.recordings_root().join(sub) } } else { PathBuf::from(set) };
+        let _ = std::fs::create_dir_all(&p); p
+    }
+    /// All storage-area paths except `name` (to skip nested folders when scanning).
+    pub fn other_folders(&self, name: &str) -> Vec<PathBuf> {
+        let keys = self.cfg.read().unwrap().get("storage").keys();
+        keys.into_iter().filter(|k| k != name).map(|k| self.folder(&k)).collect()
+    }
+    /// Is the camera active under the current (or overridden) profile and not paused?
+    pub fn cam_active(&self, short: &str) -> bool {
+        let (Some(c), Some(st)) = (self.cam_cfg(short), self.cam(short)) else { return false };
+        if !c.get("enabled").b(true) || st.paused_until.load(Ordering::Relaxed) > util::now() { return false }
+        let ov = st.override_profile.load(Ordering::Relaxed);
+        let p = if ov > 0 { ov } else { self.profile() };
+        if p == 0 { return false }
+        let ps = c.get("profiles").arr();
+        ps.is_empty() || ps.iter().any(|x| x.i(-1) == p)
+    }
+    pub fn uptime(&self) -> i64 { util::now() - self.started }
+}
+
+pub fn ffmpeg_exe() -> &'static str { if cfg!(windows) { "ffmpeg.exe" } else { "ffmpeg" } }
+pub fn find_ffmpeg(configured: &str) -> String {
+    if !configured.is_empty() && configured != "ffmpeg" && std::path::Path::new(configured).exists() { return configured.to_string() }
+    let exe = util::exe_dir();
+    for c in [exe.join(ffmpeg_exe()), exe.join("bin").join(ffmpeg_exe()), exe.join("..").join("..").join(ffmpeg_exe()), PathBuf::from(ffmpeg_exe()), PathBuf::from("bin").join(ffmpeg_exe())] {
+        if c.is_file() { return c.to_string_lossy().to_string() }
+    }
+    if !configured.is_empty() { configured.to_string() } else { "ffmpeg".into() }
+}
+pub fn ffmpeg_works(path: &str) -> bool {
+    std::process::Command::new(path).arg("-version").stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).status().map(|s| s.success()).unwrap_or(false)
+}

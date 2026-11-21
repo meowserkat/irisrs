@@ -1,0 +1,13 @@
+# Give the compiler a big stack (64 MB). Windows threads get a small stack by default, and
+# optimizing large functions could crash rustc with STATUS_ACCESS_VIOLATION (0xc0000005).
+[env]
+RUST_MIN_STACK = "67108864"
+
+# Build a self-contained executable: link the C runtime statically on Windows so irisrs.exe
+# runs on any Windows PC without installing the Visual C++ Redistributable.
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]
+[target.aarch64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]
+[target.i686-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]
