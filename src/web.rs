@@ -712,6 +712,7 @@ fn json_cmd_tools(app: &Arc<App>, r: &Request, b: &Json, a: &Auth, cmd: &str) ->
         "sounddelete" => need_admin!({ let n = b.get("name").s(""); if n.contains("..") || n.contains('/') || n.contains('\\') { return fail("bad name") } let _ = std::fs::remove_file(app.db.dir.join("sounds").join(&n)); ok(Json::Null) }),
         "cpaistatus" => need_admin!(ok(crate::cpai::status(app))),
         "cpaiinstall" => need_admin!(match crate::cpai::install(app.clone(), &b.get("method").s("docker")) { Ok(()) => ok(crate::cpai::status(app)), Err(e) => fail(&e) }),
+        "cpaicancel" => need_admin!({ crate::cpai::cancel(); ok(crate::cpai::status(app)) }),
         "cpaialpr" => need_admin!(match crate::cpai::install_alpr(app) { Ok(m) => ok(m.as_str()), Err(e) => fail(&e) }),
         "cpaienable" => need_admin!({ let note = crate::cpai::enable(app, b.get("on").b(true)); ok(crate::cpai::status(app).with("note", note.as_str())) }),
         "readplate" => {

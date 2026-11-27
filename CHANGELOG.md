@@ -5,6 +5,18 @@ Every release lists **Added**, **Changed**, **Fixed** and **Known limitations** 
 
 ---
 
+## 0.0.44 — 2026-11-27
+
+### Fixed
+- **CodeProject.AI install stuck on "waiting for CodeProject.AI Server to start…" when Windows blocked the installer** (Smart App Control, SmartScreen or antivirus). The page waited up to 4 minutes and hid the Install button meanwhile. Now:
+  - If the Windows installer leaves no "CodeProject.AI Server" service after 60 seconds, or Windows refuses to start it, the install stops.
+  - It then explains what happened and how to continue: use Docker (install Docker Desktop, then press Install again), or install by hand (download, Properties → Unblock, run, allow).
+  - It also notes that Smart App Control can only be switched off as a whole, and usually can't be turned back on.
+  - The Install button comes back as soon as an install ends.
+
+### Added
+- **✕ Cancel** next to a running CodeProject.AI install. New JSON command `cpaicancel` (admin).
+
 ## 0.0.43 — 2026-11-20
 
 ### Fixed

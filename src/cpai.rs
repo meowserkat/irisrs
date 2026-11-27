@@ -15,6 +15,14 @@ const WIN_ZIP: &str = "https://codeproject-ai-bunny.b-cdn.net/server/installers/
 
 /// Progress of a running install (shown on the settings page).
 static JOB: Mutex<(String, bool, String)> = Mutex::new((String::new(), false, String::new())); // (step, running, error)
+/// Set by "Cancel": the install thread stops at its next check.
+static CANCEL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+fn cancelled() -> bool { CANCEL.load(std::sync::atomic::Ordering::Relaxed) }
+
+/// Stop waiting for an install (the page gets its Install button back).
+pub fn cancel() { CANCEL.store(true, std::sync::atomic::Ordering::Relaxed); let mut g = JOB.lock().unwrap(); if g.1 { g.1 = false; g.0 = "cancelled".into(); g.2 = "install cancelled".into(); } }
+
+const SAC_HINT: &str = "Windows did not run the CodeProject.AI installer. Smart App Control (or SmartScreen / antivirus) most likely blocked it, because the installer isn't signed in a way Windows trusts. To install anyway: (1) use Docker instead — install Docker Desktop on the server, then press Install again and IrisRS uses Docker; or (2) install CodeProject.AI by hand — download it from codeproject.com, right-click the file → Properties → Unblock, run it, and allow it when Windows asks. Smart App Control can only be switched off, not told to allow one program (Windows Security → App & browser control → Smart App Control), and on most PCs it cannot be turned back on afterwards.";
 fn step(s: &str) { let mut g = JOB.lock().unwrap(); g.0 = s.to_string(); }
 
 fn run(cmd: &str, args: &[&str]) -> Option<String> {
@@ -77,11 +85,6 @@ pub fn status(app: &App) -> Json {
         .with("job", Json::obj().with("step", step.as_str()).with("running", running).with("error", error.as_str()))
 }
 
-fn wait_up(app: &App, secs: u64) -> bool {
-    for _ in 0..secs / 3 { if get(app, "/v1/status/ping").is_some() { return true } std::thread::sleep(std::time::Duration::from_secs(3)); }
-    false
-}
-
 /// Install the License Plate Reader module through the server's own module installer.
 pub fn install_alpr(app: &App) -> Result<String, String> {
     if get(app, "/v1/status/ping").is_none() { return Err("CodeProject.AI Server is not running".into()) }
@@ -97,6 +100,7 @@ pub fn install_alpr(app: &App) -> Result<String, String> {
 /// One-click install in the background. method: "docker" or "windows".
 pub fn install(app: std::sync::Arc<App>, method: &str) -> Result<(), String> {
     { let mut g = JOB.lock().unwrap(); if g.1 { return Err("an install is already running".into()) } *g = ("starting".into(), true, String::new()); }
+    CANCEL.store(false, std::sync::atomic::Ordering::Relaxed);
     let method = method.to_string();
     std::thread::spawn(move || {
         let r = (|| -> Result<(), String> {
@@ -127,10 +131,18 @@ pub fn install(app: std::sync::Arc<App>, method: &str) -> Result<(), String> {
                 let s = setup.to_string_lossy().replace('\'', "''");
                 let ps = if s.to_lowercase().ends_with(".msi") { format!("Start-Process msiexec -ArgumentList '/i','\"{s}\"','/qn','/norestart' -Verb RunAs -Wait") }
                          else { format!("Start-Process '{s}' -ArgumentList '/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART' -Verb RunAs -Wait") };
-                run("powershell", &["-NoProfile", "-NonInteractive", "-Command", &ps]).ok_or("the installer did not finish (cancelled, or permission refused)")?;
+                run("powershell", &["-NoProfile", "-NonInteractive", "-Command", &ps]).ok_or(SAC_HINT)?;
             }
             step("waiting for CodeProject.AI Server to start…");
-            if !wait_up(&app, 240) { return Err("installed, but the server did not answer on port 32168 within 4 minutes".into()) }
+            // a blocked installer leaves nothing behind: no service, no answer. Give up after 60 s then, with an explanation.
+            let mut up = false;
+            for i in 0..80 {
+                if cancelled() { return Err("install cancelled".into()) }
+                if get(&app, "/v1/status/ping").is_some() { up = true; break }
+                if i == 20 && method == "windows" && service_state().is_none() { return Err(SAC_HINT.into()) }
+                std::thread::sleep(std::time::Duration::from_secs(3));
+            }
+            if !up { return Err("installed, but the server did not answer on port 32168 within 4 minutes — check Windows Services for \"CodeProject.AI Server\"".into()) }
             // use it
             { let mut c = app.cfg.write().unwrap(); let mut ai = c.get("ai").clone(); ai.set("provider", "codeproject"); if ai.get("url").s("").is_empty() { ai.set("url", "http://127.0.0.1:32168"); } c.set("ai", ai); }
             app.save_cfg();
@@ -138,7 +150,7 @@ pub fn install(app: std::sync::Arc<App>, method: &str) -> Result<(), String> {
             match install_alpr(&app) { Ok(m) => step(&m), Err(e) => step(&format!("server installed; plate reader module: {e}")) }
             Ok(())
         })();
-        let mut g = JOB.lock().unwrap(); g.1 = false;
+        let mut g = JOB.lock().unwrap(); g.1 = false; if cancelled() { return }
         match r { Ok(()) => { app.log(0, "ai", &format!("CodeProject.AI Server installed ({method})")); } Err(e) => { app.log(2, "ai", &format!("CodeProject.AI install: {e}")); g.2 = e; g.0 = "failed".into(); } }
     });
     Ok(())
