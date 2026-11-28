@@ -11,6 +11,7 @@ mod json;
 mod lpr;
 mod lpv;
 mod motion;
+mod ntp;
 mod portable;
 mod ptz;
 mod recordings;
@@ -119,6 +120,7 @@ fn main() {
     rtmp::start(app.clone());
     // keep the clock offset current: daylight-saving changes and time-zone setting changes apply without a restart
     { let a = app.clone(); std::thread::spawn(move || loop { std::thread::sleep(std::time::Duration::from_secs(120)); util::apply_tz(&a.cfg()); }); }
+    ntp::start(app.clone());
     let w = app.cfg().get("web").clone();
     let addr = format!("{}:{}", w.get("bind").s("0.0.0.0"), w.get("port").i(8081));
     app.log(0, "web", &format!("web server listening on http://{addr}/"));

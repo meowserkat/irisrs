@@ -391,7 +391,7 @@ pub fn json_cmd(app: &Arc<App>, r: &Request, b: &Json) -> Json {
     }
     let Some(a) = authenticate(app, r, b) else { return fail("authentication required") };
     macro_rules! need_admin { ($e:expr) => { if a.admin { $e } else { fail("admin required") } } }
-    const READ_ONLY: &[&str] = &["soundlist", "rtmpstatus", "recdays", "fsbrowse", "campresets", "presetfill", "camget", "recsearch", "exportjobs", "timeline", "layouts", "status", "camlist", "alertlist", "cliplist", "objects", "plates", "log", "dbreport", "alarmlist", "health", "stats", "audit", "bookmarks", "cases"];
+    const READ_ONLY: &[&str] = &["timestatus", "soundlist", "rtmpstatus", "recdays", "fsbrowse", "campresets", "presetfill", "camget", "recsearch", "exportjobs", "timeline", "layouts", "status", "camlist", "alertlist", "cliplist", "objects", "plates", "log", "dbreport", "alarmlist", "health", "stats", "audit", "bookmarks", "cases"];
     if !READ_ONLY.contains(&cmd.as_str()) || (cmd == "status" && (!b.get("signal").is_null() || !b.get("profile").is_null())) || cmd == "search" {
         let mut d = b.clone(); if let Json::Obj(m) = &mut d { m.remove("session"); m.remove("response"); m.remove("pw"); m.remove("pass"); } crate::config::redact(&mut d);
         crate::security::audit(app, &a.user, &r.peer, &cmd, &d);
@@ -614,7 +614,10 @@ fn json_cmd_more(app: &Arc<App>, r: &Request, b: &Json, a: &Auth, cmd: &str) -> 
             let cams = if cams.is_empty() { app.cfg().get("cameras").arr().iter().map(|c| c.get("short").s("")).filter(|c| can_see(&a, c)).collect() } else { cams };
             match crate::recordings::export(app, b.get("start").i(0), b.get("end").i(0), cams, &b.get("mode").s("joined"), &a.user) { Ok(j) => ok(j), Err(e) => fail(&e) }
         }
-        "exportjobs" => ok(app.db.clips.query(|c| c.get("type").s("") == "export" && !c.get("range_start").is_null(), 50)),
+        "exportjobs" => ok(Json::obj().with("jobs", app.db.clips.query(|c| c.get("type").s("") == "export" && !c.get("range_start").is_null(), 50)).with("keep_hours", app.cfg().get("exports_keep_hours").i(12))),
+        "exportcancel" => { let id = b.get("id").i(-1); if crate::recordings::cancel(id) { ok("cancelling") } else { fail("this export is not running") } }
+        "exportdelete" => match crate::recordings::delete(app, b.get("id").i(-1)) { Ok(()) => { app.log(0, "export", &format!("export {} deleted by {}", b.get("id").i(-1), a.user)); ok(Json::Null) } Err(e) => fail(&e) },
+        "exportkeep" => need_admin!({ let h = b.get("hours").i(12).clamp(0, 24 * 365); { let mut c = app.cfg.write().unwrap(); c.set("exports_keep_hours", h); } app.save_cfg(); crate::recordings::prune(app); ok(h) }),
         "storagecfg" => need_admin!({
             // get / set the recordings root, per-area folders (blank = inside the root), limits and chunk length
             let writable = |p: &str| -> Result<(), String> { let test = std::path::Path::new(p).join(".irisrs-write-test"); std::fs::create_dir_all(p).and_then(|_| std::fs::write(&test, b"ok")).map(|_| { let _ = std::fs::remove_file(&test); }).map_err(|e| format!("cannot write to {p}: {e}")) };
@@ -797,6 +800,10 @@ fn json_cmd_tools(app: &Arc<App>, r: &Request, b: &Json, a: &Auth, cmd: &str) ->
             app.log(0, "config", &format!("RTMP streaming for {short} {} by {}", if on { "on" } else { "off" }, a.user)); ok(Json::Null)
         }),
         "rtmpstatus" => ok(crate::rtmp::status()),
+        "timestatus" => ok(crate::ntp::status(app)),
+        "timesync" => need_admin!(match crate::ntp::sync(app) { Ok(j) => ok(j), Err(e) => fail(&e) }),
+        "timetest" => need_admin!(match crate::ntp::query(&b.get("server").s("")) { Ok((o, d, s)) => ok(Json::obj().with("offset_ms", o).with("delay_ms", d).with("stratum", s as i64)), Err(e) => fail(&e) }),
+        "axistime" => need_admin!(axis_time(app, &b.get("camera").s(""))),
         "rtmplayout" => need_admin!({
             // save / delete / enable / disable a layout stream {op, layout:{name, server, stream_key, width, height, fps, kbps, labels, cols, rows, cells:[{cam,x,y,w,h}], enabled}}
             let op = b.get("op").s("save"); let mut l = b.get("layout").clone(); let name = l.get("name").s(b.get("name").s("").as_str()).trim().to_string();
@@ -995,4 +1002,29 @@ fn json_cmd_tools(app: &Arc<App>, r: &Request, b: &Json, a: &Auth, cmd: &str) ->
         "export" => need_admin!({ let id = b.get("id").i(0); match crate::export::export(app, id, b) { Ok(v) => ok(v), Err(e) => fail(&e) } }),
         _ => fail("unknown command"),
     }
+}
+
+/// Point an Axis camera at IrisRS's time server (NTP, manual server = this computer's address toward the camera).
+fn axis_time(app: &App, short: &str) -> Json {
+    let Some(c) = app.cam_cfg_raw(short) else { return fail("no such camera") };
+    let t = app.cfg().get("time").clone();
+    if !t.get("server_enabled").b(false) { return fail("turn on the time server first (System settings → General → Time)") }
+    if t.get("server_port").i(123) != 123 { return fail("cameras only use NTP port 123 — set the time server port to 123") }
+    let host = c.get("host").s(""); if host.is_empty() { return fail("camera has no IP address (Properties tab)") }
+    let Some(me) = crate::discovery::ip_toward(&host) else { return fail("cannot work out this computer's address toward the camera") };
+    let scheme = if c.get("https").b(false) { "https" } else { "http" };
+    let base = format!("{scheme}://{host}:{}/axis-cgi/param.cgi?action=update", c.get("http_port").i(80));
+    let send = |q: &str| { let u = format!("{base}&{q}"); let mut r = crate::http::ClientReq::new("GET", &u); r.timeout_s = 10;
+        if !c.get("user").s("").is_empty() { r.auth = Some((c.get("user").s(""), c.get("pass").s(""))); } app.client.send(r) };
+    // newer firmware: Time.ObtainFromDHCP + Time.NTP.Server; older: Network.NTP.ServerAddress
+    let tries = [format!("Time.SyncSource=NTP&Time.ObtainFromDHCP=no&Time.NTP.Server={me}"), format!("Time.SyncSource=NTP&Network.NTP.NTPDHCP=no&Network.NTP.ServerAddress={me}"), format!("Time.SyncSource=NTP&Network.NTP.ServerAddress={me}")];
+    let mut last = String::new();
+    for q in &tries { match send(q) {
+        Ok((200, body)) if String::from_utf8_lossy(&body).trim().starts_with("OK") => { app.log(0, short, &format!("camera set to get its time from IrisRS ({me})")); return ok(Json::obj().with("server", me.to_string())) }
+        Ok((200, body)) => last = String::from_utf8_lossy(&body).trim().chars().take(160).collect(),
+        Ok((401, _)) => return fail("camera refused the login (an administrator account is needed to change camera settings)"),
+        Ok((code, _)) => last = format!("camera answered HTTP {code}"),
+        Err(e) => return fail(&util::mask_creds(&e)),
+    } }
+    fail(&format!("camera did not accept the NTP setting ({last}) — set it by hand: camera web page → System → Date and time → NTP server {me}"))
 }

@@ -65,6 +65,7 @@ pub fn camera_retention(app: &App) {
 
 pub fn housekeeping(app: &App) {
     camera_retention(app);
+    crate::recordings::prune(app);
     disk_guard(app);
     let st = app.cfg().get("storage").clone();
     for name in st.keys() {

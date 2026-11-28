@@ -54,6 +54,8 @@ pub const DEFAULT: &str = r#"{
   "recordings_root": "",
   "storage_mirror": "",
   "rtmp_layouts": [],
+  "exports_keep_hours": 12,
+  "time": { "source": "system", "servers": "pool.ntp.org, time.windows.com", "sync_minutes": 15, "server_enabled": false, "server_bind": "0.0.0.0", "server_port": 123 },
   "disk_guard": { "enabled": true, "min_free_pct": 10 },
   "federation": [],
   "maps": [],

@@ -5,6 +5,30 @@ Every release lists **Added**, **Changed**, **Fixed** and **Known limitations** 
 
 ---
 
+## 0.0.48
+
+### Exports
+- The **Exports** section now sits above the search results on the Recordings page, and the page scrolls to it when you start an export.
+- A running export shows a **progress bar with a percentage**, which follows ffmpeg's progress through the video. Creating the ZIP is the last 5 %.
+- **✖ Cancel** stops a running export straight away, kills ffmpeg and removes the partial files. The export is then marked *cancelled*.
+- **🗑 Delete** removes an export's ZIP, its folder and its entry.
+- Finished, failed and cancelled exports are **deleted automatically after 12 hours**.
+  - Change the time in the box above the list; 0 keeps exports until you delete them. The setting is `exports_keep_hours`.
+  - Each export shows when it will be deleted.
+
+### Time
+- **Time source** (System settings → General → Time):
+  - *This computer's clock* is the default.
+  - *NTP time servers* uses a comma-separated list, for example `pool.ntp.org, time.windows.com`. The servers are checked every 15 minutes (configurable).
+  - With NTP, IrisRS corrects its own clock by the measured offset; recordings, timestamps and logs all use the corrected time. The Windows clock itself is not changed.
+  - The log warns when the computer's clock is more than 2 s off.
+  - **Sync now** and **Test servers** buttons, plus live status: offset, round trip, stratum and last check.
+- **Time server for cameras**: IrisRS can answer NTP (SNTP) requests on UDP port 123, so cameras without internet access keep the same time as the recordings.
+  - It is off by default. The listen address and port are configurable.
+  - The status shows the number of requests answered and the last camera that asked.
+  - If port 123 is busy (usually the Windows Time service), the error explains how to stop that service.
+- Axis cameras get a **🕒 Use IrisRS as the camera's time server** button (Camera settings → Video → Camera clock). It sets the camera to NTP using this computer's address toward that camera.
+
 ## 0.0.47 — 2026-11-28
 
 ### Fixed

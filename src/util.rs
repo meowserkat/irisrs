@@ -1,8 +1,14 @@
 //! Small self-contained helpers: hashing (MD5/SHA-1), base64, time & date formatting, ids.
 use std::time::{SystemTime, UNIX_EPOCH};
 
-pub fn now() -> i64 { SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0) }
-pub fn now_ms() -> i64 { SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis() as i64).unwrap_or(0) }
+/// Correction (ms) added to the computer's clock when the time source is NTP (see ntp.rs).
+static CLOCK_OFFSET: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(0);
+pub fn set_clock_offset(ms: i64) { CLOCK_OFFSET.store(ms, std::sync::atomic::Ordering::Relaxed) }
+pub fn clock_offset() -> i64 { CLOCK_OFFSET.load(std::sync::atomic::Ordering::Relaxed) }
+/// The computer's own clock, uncorrected.
+pub fn sys_ms() -> i64 { SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis() as i64).unwrap_or(0) }
+pub fn now_ms() -> i64 { sys_ms() + clock_offset() }
+pub fn now() -> i64 { now_ms().div_euclid(1000) }
 
 /// Local-time offset in seconds (configured, since std has no TZ database).
 static TZ: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(0);
