@@ -46,6 +46,7 @@ fn route(app: &Arc<App>, r: Request) -> Response {
         return Response::json(&json_cmd(app, &r, &body));
     }
     if path == "/axis/lpv" || path == "/lpv" { return crate::lpv::handle(app, &r) }
+    if path == "/axis/event" || path == "/camera/event" { return crate::lpv::handle_event(app, &r) }
     let Some(auth) = authenticate(app, &r, &Json::Null) else {
         return Response::new(401, "text/plain", "authentication required").header("WWW-Authenticate", &format!("Basic realm=\"{}\"", app.cfg().get("web").get("realm").s("IrisRS")));
     };
@@ -161,8 +162,44 @@ fn route(app: &Arc<App>, r: Request) -> Response {
                 }))}
         }
         ["clip", id] => serve_clip(app, &r, &auth, id.trim_end_matches(".mp4").parse().unwrap_or(-1)),
+        ["alertvideo", id] => alert_video(app, &r, &auth, id.trim_end_matches(".mp4").parse().unwrap_or(-1)),
         _ => route_more(app, r, &auth, &seg),
     }
+}
+
+/// Download the video of one alert as a single MP4: a few seconds before it until a few seconds after
+/// it ended, cut from the recording chunks without re-encoding (picture and sound).
+fn alert_video(app: &Arc<App>, r: &Request, auth: &Auth, id: i64) -> Response {
+    let Some(a) = app.db.alerts.get(id) else { return Response::not_found() };
+    let cam = a.get("camera").s("");
+    if !can_see(auth, &cam) { return Response::new(403, "text/plain", "forbidden") }
+    let pre = r.q("pre").and_then(|v| v.parse::<i64>().ok()).unwrap_or(10).clamp(0, 300);
+    let post = r.q("post").and_then(|v| v.parse::<i64>().ok()).unwrap_or(15).clamp(0, 600);
+    let t = a.get("time").i(0);
+    let end = a.get("end").i(t + 30).max(t + 5);
+    let (s, e) = (t - pre, (end + post).min(t + 900));
+    let clips = crate::recordings::search(app, s, e, &[cam.clone()]);
+    if clips.is_empty() { return Response::new(404, "text/plain; charset=utf-8", "No recording covers this alert (recording was off, or the video has been deleted).") }
+    let dir = std::env::temp_dir().join(format!("irisrs-alert-{}", util::rand_hex(6)));
+    let _ = std::fs::create_dir_all(&dir);
+    let list = dir.join("list.txt"); let out = dir.join("alert.mp4");
+    let mut txt = String::from("ffconcat version 1.0\n");
+    for c in &clips {
+        let (cs, ce) = (c.get("time").i(0), c.get("end").i(0));
+        let abs = std::path::absolute(c.get("path").s("")).map(|p| p.to_string_lossy().to_string()).unwrap_or(c.get("path").s(""));
+        txt += &format!("file '{}'\n", abs.replace('\\', "/").replace('\'', "'\\''"));
+        if s > cs { txt += &format!("inpoint {}\n", s - cs); }
+        if e < ce { txt += &format!("outpoint {}\n", e - cs); }
+    }
+    let _ = std::fs::write(&list, txt);
+    let ok = std::process::Command::new(app.ffmpeg()).args(["-v", "error", "-y", "-f", "concat", "-safe", "0", "-i"]).arg(&list)
+        .args(["-map", "0:v:0", "-map", "0:a?", "-c", "copy", "-movflags", "+faststart"]).arg(&out).stdin(std::process::Stdio::null()).output().map(|o| o.status.success()).unwrap_or(false);
+    let data = if ok { std::fs::read(&out).ok() } else { None };
+    let _ = std::fs::remove_dir_all(&dir);
+    let Some(data) = data else { return Response::new(500, "text/plain", "could not cut the video") };
+    let name = format!("{cam}_alert_{}.mp4", util::fmt_file_time(t));
+    app.log(0, &cam, &format!("alert {id} video downloaded by {} ({:.1} MB)", auth.user, data.len() as f64 / 1e6));
+    Response::new(200, "video/mp4", data).header("Content-Disposition", &format!("attachment; filename=\"{name}\""))
 }
 
 /// Second half of the URL routes (split so no single function is huge to optimize).

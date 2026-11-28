@@ -16,9 +16,9 @@ const SYN: &[(&str, &[&str])] = &[
     ("lorry", &["truck"]), ("semi", &["truck"]), ("van", &["van", "truck", "car"]), ("vans", &["van"]), ("suv", &["suv", "car"]), ("suvs", &["suv", "car"]), ("bus", &["bus"]),
     ("motorcycle", &["motorcycle"]), ("motorbike", &["motorcycle"]), ("scooter", &["motorcycle"]), ("bike", &["bicycle", "motorcycle"]), ("bicycle", &["bicycle"]), ("cyclist", &["bicycle", "person"]),
     ("boat", &["boat"]), ("dog", &["dog"]), ("dogs", &["dog"]), ("puppy", &["dog"]), ("cat", &["cat"]), ("cats", &["cat"]), ("kitten", &["cat"]), ("bird", &["bird"]), ("birds", &["bird"]),
-    ("animal", &["dog", "cat", "bird", "horse", "sheep", "cow", "bear", "deer", "raccoon", "fox", "squirrel", "rabbit", "coyote"]),
-    ("animals", &["dog", "cat", "bird", "horse", "sheep", "cow", "bear", "deer", "raccoon", "fox", "squirrel", "rabbit", "coyote"]),
-    ("pet", &["dog", "cat"]), ("pets", &["dog", "cat"]),
+    ("animal", &["animal", "dog", "cat", "bird", "horse", "sheep", "cow", "bear", "deer", "raccoon", "fox", "squirrel", "rabbit", "coyote"]),
+    ("animals", &["animal", "dog", "cat", "bird", "horse", "sheep", "cow", "bear", "deer", "raccoon", "fox", "squirrel", "rabbit", "coyote"]),
+    ("pet", &["dog", "cat", "animal"]), ("pets", &["dog", "cat", "animal"]),
     ("wildlife", &["bird", "bear", "deer", "raccoon", "fox", "squirrel", "rabbit", "coyote"]), ("deer", &["deer"]), ("raccoon", &["raccoon"]), ("fox", &["fox"]), ("bear", &["bear"]),
     ("horse", &["horse"]), ("cow", &["cow"]), ("package", &["package", "suitcase", "handbag", "backpack"]), ("packages", &["package", "suitcase", "handbag", "backpack"]),
     ("parcel", &["package", "suitcase"]), ("box", &["package", "suitcase"]), ("bag", &["backpack", "handbag", "suitcase"]), ("backpack", &["backpack"]), ("suitcase", &["suitcase"]),
@@ -148,12 +148,16 @@ pub fn run(app: &App, text: &str, limit: usize) -> Json {
     }
     out.sort_by(|a, b| b.get("time").i(0).cmp(&a.get("time").i(0)));
     out.truncate(limit);
+    // nothing found: say whether anything has ever been labelled, so "0 results" isn't a mystery
+    let note = if !out.is_empty() || q.groups.is_empty() { String::new() } else if app.db.objects.query(|_| true, 1).is_empty() {
+        "No people, animals or vehicles have been recognised yet. Motion alone doesn't say what moved: turn on AI (CodeProject.AI) for the camera, or let the camera send its own detections (System settings → AI & license plates → Camera detections).".into()
+    } else if app.db.objects.query(|o| base(o), 1).is_empty() { "Nothing was recognised on these cameras in this time range.".into() } else { String::new() };
     Json::obj().with("query", text).with("interpreted", Json::obj()
         .with("objects", q.groups.iter().map(|g| g.join("|")).collect::<Vec<_>>()).with("colors", q.colors.clone()).with("cameras", q.cameras.clone())
         .with("makes", q.makes.clone()).with("plate", q.plate.as_str()).with("start", if q.start > 0 { Json::from(util::fmt_time(q.start)) } else { Json::Null })
         .with("end", if q.end < i64::MAX { Json::from(util::fmt_time(q.end)) } else { Json::Null })
         .with("hours", format!("{:?}-{:?}", q.hour_from, q.hour_to)).with("ignored", q.unmatched.clone()))
-        .with("results", out)
+        .with("results", out).with("note", note.as_str())
 }
 
 #[cfg(test)]

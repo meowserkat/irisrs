@@ -5,6 +5,20 @@ Every release lists **Added**, **Changed**, **Fixed** and **Known limitations** 
 
 ---
 
+## 0.0.45 — 2026-11-28
+
+### Added
+- **Camera detections receiver** (`/axis/event`). Cameras that recognise objects themselves (AXIS Object Analytics, or any camera that can call a URL on an event) send what they saw, and it becomes searchable in Investigation → Search.
+  - **Camera rule:** condition = Object Analytics scenario; action = "Send notification through HTTP" to `http://<irisrs>:<port>/axis/event?key=<key>&camera=<short>&label=person`. One rule per object type.
+  - **Authentication:** the same private key as the AXIS plate receiver, in the URL or as `Authorization: Bearer`. The camera is matched by `&camera=` or by IP address.
+  - **Formats:** GET or POST (query string, form or JSON).
+  - **Labels:** human → person, vehicle → car, and also animal, cat, dog, truck, bus, bicycle, motorcycle, licenseplate.
+  - **Linking to alerts:** detections attach to the camera's current alert, or a new alert is raised. The alert's memo shows "person (camera)", and the alert counts as confirmed. Repeated events for the same object in one alert are recorded once. "Ended" events (`state=0/inactive`) are ignored.
+  - Setup instructions, a ready-to-copy address and activity are shown in System settings → AI & license plates → Camera detections.
+- **Alert video download:** a ⬇ button on every alert (Investigation → Alerts) and on every search result. One MP4 runs from 10 s before the alert to 15 s after it ended (adjustable with `?pre=`/`?post=`, up to 15 min). It's cut from the recording chunks without re-encoding, with picture and sound, and named `<camera>_alert_<date_time>.mp4`. New route `/alertvideo/<alert id>`.
+- **Search explains empty results:** when nothing has ever been recognised, the search says that motion alone doesn't say what moved, and points to AI or camera detections.
+- "animal", "pet" and "pets" also match camera detections labelled `animal`.
+
 ## 0.0.44 — 2026-11-27
 
 ### Fixed

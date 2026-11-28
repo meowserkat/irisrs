@@ -143,3 +143,69 @@ fn split_bytes<'a>(h: &'a [u8], d: &[u8]) -> Vec<&'a [u8]> {
     while let Some(i) = find(rest, d) { if i > 0 { out.push(&rest[..i]); } rest = &rest[i + d.len()..]; if rest.starts_with(b"--") { break } }
     out.into_iter().map(|p| p.strip_prefix(b"\r\n").unwrap_or(p)).collect()
 }
+
+// ---------------------------------------------------------------- camera analytics events (AXIS Object Analytics, VMD, any camera that can call a URL)
+//
+// Camera rule:  condition = Object Analytics scenario (or any event), action = "Send notification through HTTP"
+//   http://<irisrs>:<port>/axis/event?key=<receiver key>&label=person
+// IrisRS turns each call into searchable detections ("person", "car", "cat"…) attached to the camera's
+// current motion alert, or a new alert when there is none.
+
+fn canon_label(l: &str) -> String {
+    match l.trim().to_lowercase().as_str() {
+        "human" | "humans" | "person" | "people" | "persons" | "face" => "person".into(),
+        "vehicle" | "vehicles" | "car" | "cars" => "car".into(),
+        "truck" | "trucks" | "lorry" => "truck".into(), "bus" | "buses" => "bus".into(),
+        "bike" | "bicycle" | "bicycles" => "bicycle".into(), "motorcycle" | "motorcycles" | "motorbike" => "motorcycle".into(),
+        "animal" | "animals" => "animal".into(), "cat" | "cats" => "cat".into(), "dog" | "dogs" => "dog".into(),
+        "licenseplate" | "license_plate" | "plate" => "licenseplate".into(),
+        other => other.chars().filter(|c| c.is_ascii_alphanumeric() || *c == ' ').collect(),
+    }
+}
+
+pub fn handle_event(app: &std::sync::Arc<App>, r: &Request) -> Response {
+    let cfg = app.cfg().get("lpv").clone();
+    bump("events");
+    let token = cfg.get("token").s("");
+    let hdr = r.header("authorization").or(r.header("x-api-key")).unwrap_or("").trim().to_string();
+    let hdr = hdr.strip_prefix("Bearer ").unwrap_or(&hdr).trim().to_string();
+    if token.is_empty() || !(r.q("key") == Some(token.as_str()) || hdr == token) { bump("rejected"); note("last_error", Json::from(format!("camera event with wrong or missing key from {}", r.peer))); return reply(401, "wrong or missing key") }
+    // parameters may come in the URL (Axis "Send notification through HTTP"), as a form, or as JSON
+    let body = String::from_utf8_lossy(&r.body).to_string();
+    let jb = Json::parse(body.trim()).ok().unwrap_or(Json::Null);
+    let form: Vec<(String, String)> = if jb.is_null() { body.split('&').filter_map(|kv| kv.split_once('=').map(|(k, v)| (k.to_string(), util::url_decode(v)))).collect() } else { vec![] };
+    let p = |k: &str| r.q(k).map(|s| s.to_string()).or_else(|| form.iter().find(|x| x.0 == k).map(|x| x.1.clone())).or_else(|| { let v = jb.get(k).s(""); if v.is_empty() { None } else { Some(v) } }).unwrap_or_default();
+    let state = p("state").to_lowercase();
+    if ["0", "false", "inactive", "off", "stop", "end"].contains(&state.as_str()) { return reply(200, "ignored (event ended)") }
+    let labels: Vec<String> = { let l = p("label"); let l = if l.is_empty() { p("labels") } else { l }; let l = if l.is_empty() { p("class") } else { l }; let l = if l.is_empty() { "person".into() } else { l };
+        let mut v: Vec<String> = l.split([',', ';', '|', '+']).map(canon_label).filter(|x| !x.is_empty()).collect(); v.dedup(); v };
+    let Some(cam) = match_camera(app, r, &Json::obj()) else { note("unmatched", Json::from(format!("event from {} (add &camera=<short name> to the URL)", r.peer))); return reply(404, "unknown camera — add &camera=<IrisRS short name> to the URL") };
+    let short = cam.get("short").s("");
+    let conf = { let c = p("confidence").parse::<f64>().unwrap_or(0.9); if c > 1.0 { c / 100.0 } else { c } };
+    let now = util::now();
+    // attach to the camera's current alert (last 30 s), otherwise raise one and wait briefly for it
+    // the camera's current alert: its newest one, if the camera is still triggered or it began in the last 30 s
+    let recent = |a: &App| { let trig = a.cam(&short).map(|s| s.triggered.load(std::sync::atomic::Ordering::Relaxed)).unwrap_or(false);
+        a.db.alerts.query(|x| x.get("camera").s("") == short, 1).into_iter().next().filter(|x| trig || x.get("time").i(0) >= now - 30) };
+    let mut alert = recent(app);
+    if alert.is_none() {
+        if let Some(st) = app.cam(&short) { st.send(crate::state::CamCmd::Trigger(format!("camera detected {}", labels.join(", ")))); }
+        for _ in 0..20 { std::thread::sleep(std::time::Duration::from_millis(150)); alert = recent(app); if alert.is_some() { break } }
+    }
+    let alert_id = alert.as_ref().map(|a| a.get("id").i(0)).unwrap_or(0);
+    let img = alert.as_ref().map(|a| a.get("image").s("")).filter(|s| !s.is_empty())
+        .or_else(|| std::fs::read(app.live_dir().join(format!("{short}.jpg"))).ok().map(|j| app.db.save_thumb(&j, &format!("event_{short}")))).unwrap_or_default();
+    let mut added = vec![];
+    for l in &labels {
+        // one detection per label per alert (cameras repeat events while the object stays)
+        if alert_id > 0 && !app.db.objects.query(|o| o.get("alert").i(0) == alert_id && o.get("label").s("") == *l, 1).is_empty() { continue }
+        app.db.objects.insert(Json::obj().with("label", l.as_str()).with("confidence", conf).with("bbox", Json::Arr(vec![])).with("color", "").with("camera", short.as_str()).with("alert", alert_id).with("image", img.as_str()).with("source", "camera").with("scenario", p("scenario").as_str()));
+        added.push(l.clone());
+    }
+    if alert_id > 0 && !added.is_empty() {
+        app.db.alerts.update(alert_id, |a| { let m = a.get("memo").s(""); let add = added.join(", "); a.set("memo", if m.is_empty() { format!("{add} (camera)") } else { format!("{m}, {add} (camera)") }); a.set("confirmed", true); });
+        app.log(0, &short, &format!("camera detected: {}", added.join(", ")));
+    }
+    note("last_event", Json::from(format!("{} on {short} at {}", labels.join(", "), util::fmt_time(now))));
+    reply(200, &format!("recorded: {}", if added.is_empty() { "already noted".into() } else { added.join(", ") }))
+}
