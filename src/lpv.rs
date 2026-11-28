@@ -173,13 +173,20 @@ pub fn handle_event(app: &std::sync::Arc<App>, r: &Request) -> Response {
     // parameters may come in the URL (Axis "Send notification through HTTP"), as a form, or as JSON
     let body = String::from_utf8_lossy(&r.body).to_string();
     let jb = Json::parse(body.trim()).ok().unwrap_or(Json::Null);
-    let form: Vec<(String, String)> = if jb.is_null() { body.split('&').filter_map(|kv| kv.split_once('=').map(|(k, v)| (k.to_string(), util::url_decode(v)))).collect() } else { vec![] };
+    let is_form = r.header("content-type").map(|c| c.to_ascii_lowercase().contains("x-www-form-urlencoded")).unwrap_or(false);
+    let form: Vec<(String, String)> = if jb.is_null() && is_form { body.split('&').filter_map(|kv| kv.split_once('=').map(|(k, v)| (k.to_string(), util::url_decode(v)))).collect() } else { vec![] };
     let p = |k: &str| r.q(k).map(|s| s.to_string()).or_else(|| form.iter().find(|x| x.0 == k).map(|x| x.1.clone())).or_else(|| { let v = jb.get(k).s(""); if v.is_empty() { None } else { Some(v) } }).unwrap_or_default();
     let state = p("state").to_lowercase();
     if ["0", "false", "inactive", "off", "stop", "end"].contains(&state.as_str()) { return reply(200, "ignored (event ended)") }
     let labels: Vec<String> = { let l = p("label"); let l = if l.is_empty() { p("labels") } else { l }; let l = if l.is_empty() { p("class") } else { l }; let l = if l.is_empty() { "person".into() } else { l };
         let mut v: Vec<String> = l.split([',', ';', '|', '+']).map(canon_label).filter(|x| !x.is_empty()).collect(); v.dedup(); v };
-    let Some(cam) = match_camera(app, r, &Json::obj()) else { note("unmatched", Json::from(format!("event from {} (add &camera=<short name> to the URL)", r.peer))); return reply(404, "unknown camera — add &camera=<IrisRS short name> to the URL") };
+    let Some(cam) = match_camera(app, r, &Json::obj()) else {
+        let names: Vec<String> = app.cfg().get("cameras").arr().iter().map(|c| c.get("short").s("")).collect();
+        let given = r.q("camera").unwrap_or("").to_string();
+        let msg = if given.is_empty() { format!("event from {} — add &camera=<name> to the URL; cameras: {}", r.peer, names.join(", ")) } else { format!("event for camera={given} from {} — no camera has that name; use one of: {}", r.peer, names.join(", ")) };
+        note("unmatched", Json::from(msg.as_str())); app.log(1, "camera-event", &msg);
+        return reply(404, &msg)
+    };
     let short = cam.get("short").s("");
     let conf = { let c = p("confidence").parse::<f64>().unwrap_or(0.9); if c > 1.0 { c / 100.0 } else { c } };
     let now = util::now();
@@ -190,10 +197,12 @@ pub fn handle_event(app: &std::sync::Arc<App>, r: &Request) -> Response {
     let mut alert = recent(app);
     if alert.is_none() {
         if let Some(st) = app.cam(&short) { st.send(crate::state::CamCmd::Trigger(format!("camera detected {}", labels.join(", ")))); }
-        for _ in 0..20 { std::thread::sleep(std::time::Duration::from_millis(150)); alert = recent(app); if alert.is_some() { break } }
+        for _ in 0..40 { std::thread::sleep(std::time::Duration::from_millis(150)); alert = recent(app); if alert.is_some() { break } }
     }
     let alert_id = alert.as_ref().map(|a| a.get("id").i(0)).unwrap_or(0);
-    let img = alert.as_ref().map(|a| a.get("image").s("")).filter(|s| !s.is_empty())
+    let sent_jpeg: Option<Vec<u8>> = { let b = &r.body; b.windows(2).position(|w| w == [0xFF, 0xD8]).map(|st| { let rest = &b[st..]; let en = rest.windows(2).rposition(|w| w == [0xFF, 0xD9]).map(|e| e + 2).unwrap_or(rest.len()); rest[..en].to_vec() }).filter(|j| j.len() > 1000) };
+    if let (Some(j), Some(a)) = (&sent_jpeg, &alert) { if a.get("image").s("").is_empty() || a.get("reason").s("").starts_with("external") { let name = app.db.save_thumb(j, &format!("event_{short}")); app.db.alerts.update(a.get("id").i(0), |x| { x.set("image", name.as_str()); }); } }
+    let img = sent_jpeg.as_ref().map(|j| app.db.save_thumb(j, &format!("event_{short}"))).or_else(|| alert.as_ref().map(|a| a.get("image").s("")).filter(|s| !s.is_empty()))
         .or_else(|| std::fs::read(app.live_dir().join(format!("{short}.jpg"))).ok().map(|j| app.db.save_thumb(&j, &format!("event_{short}")))).unwrap_or_default();
     let mut added = vec![];
     for l in &labels {

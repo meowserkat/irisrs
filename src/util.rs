@@ -316,7 +316,8 @@ pub fn url_decode(s: &str) -> String {
     while i < b.len() {
         match b[i] {
             b'+' => o.push(b' '),
-            b'%' if i + 2 < b.len() + 0 && i + 2 <= b.len() - 1 => { if let Ok(v) = u8::from_str_radix(&s[i + 1..i + 3], 16) { o.push(v); i += 2 } else { o.push(b'%') } }
+            // work on bytes: slicing the str here panicked when a multi-byte character followed '%'
+            b'%' if i + 2 < b.len() => { let h = |c: u8| (c as char).to_digit(16); match (h(b[i + 1]), h(b[i + 2])) { (Some(x), Some(y)) => { o.push((x * 16 + y) as u8); i += 2 } _ => o.push(b'%') } }
             x => o.push(x),
         }
         i += 1;
@@ -402,5 +403,15 @@ pub fn console_line(level: i64, source: &str, msg: &str) -> String {
         format!("\x1b[2m{stamp}\x1b[0m \x1b[1;{col}m{name:>5}\x1b[0m \x1b[36m{source}\x1b[0m\x1b[2m:\x1b[0m {mcol}{msg}\x1b[0m")
     } else {
         format!("{stamp} {name:>5} {source}: {msg}")
+    }
+}
+
+#[cfg(test)]
+mod url_tests {
+    #[test]
+    fn url_decode_odd_input() {
+        assert_eq!(super::url_decode("a%20b+c"), "a b c");
+        assert_eq!(super::url_decode("100%"), "100%");
+        let _ = super::url_decode("x%\u{fffd}\u{fffd}y%4"); // must not panic
     }
 }

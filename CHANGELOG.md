@@ -5,6 +5,16 @@ Every release lists **Added**, **Changed**, **Fixed** and **Known limitations** 
 
 ---
 
+## 0.0.47 — 2026-11-28
+
+### Fixed
+- **Crash on camera messages carrying an image** (Axis "Send images through HTTP"). The URL/form decoder (`util::url_decode`) sliced text at byte positions and panicked when a `%` was followed by a multi-byte character, so the request was dropped without an answer. It now decodes byte by byte, with a unit test. The camera-event receiver also only reads form fields from form-encoded bodies.
+- **Camera detections no longer separate from the alert they caused:** when a detection raises a new alert, IrisRS now waits up to 6 s (was 3 s) for it, so the detection is attached to that alert.
+
+### Changed
+- **Pictures sent by the camera are used:** with "Send images through HTTP", the camera's JPEG becomes the detection's picture, and the alert's snapshot when the event created the alert.
+- **Clearer unknown-camera message:** an event with an unknown `camera=` name (for example the placeholder `CAMERA`) that can't be matched by address is logged and shown in Camera detections, with the list of valid camera names.
+
 ## 0.0.46 — 2026-11-28
 
 ### Fixed

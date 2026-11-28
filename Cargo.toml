@@ -1,6 +1,6 @@
 [package]
 name = "irisrs"
-version = "0.0.46"
+version = "0.0.47"
 edition = "2021"
 description = "Blue-Iris-style video surveillance NVR with object recognition and license plate tracking"
 license = "MIT"
