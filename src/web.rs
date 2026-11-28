@@ -679,7 +679,16 @@ fn json_cmd_more(app: &Arc<App>, r: &Request, b: &Json, a: &Auth, cmd: &str) -> 
             let c = app.cfg(); let port = c.get("web").get("port").i(8081);
             let ip = crate::discovery::local_ipv4().map(|i| i.to_string()).unwrap_or("<this-pc-ip>".into());
             let token = c.get("lpv").get("token").s("");
-            ok(Json::obj().with("url", format!("http://{ip}:{port}/axis/lpv?key={token}")).with("token", token.as_str()).with("enabled", c.get("lpv").get("enabled").b(true)).with("stats", crate::lpv::stats()))
+            // ready-made addresses per camera, using the server address that camera can actually reach
+            let cams: Vec<Json> = c.get("cameras").arr().iter().map(|cam| {
+                let host = cam.get("host").s("");
+                let host = if host.is_empty() { cam.get("url").s("").split("://").nth(1).and_then(|r| r.split('/').next()).map(|h| h.rsplit_once('@').map(|x| x.1).unwrap_or(h).split(':').next().unwrap_or("").to_string()).unwrap_or_default() } else { host };
+                let sip = crate::discovery::ip_toward(&host).map(|i| i.to_string()).unwrap_or(ip.clone());
+                let short = cam.get("short").s("");
+                Json::obj().with("camera", short.as_str()).with("name", cam.get("name").s(&short)).with("camera_ip", host.as_str()).with("server_ip", sip.as_str())
+                    .with("event_url", format!("http://{sip}:{port}/axis/event?key={token}&camera={short}&label=person")).with("lpv_url", format!("http://{sip}:{port}/axis/lpv?key={token}&camera={short}"))
+            }).collect();
+            ok(Json::obj().with("cameras", Json::Arr(cams)).with("url", format!("http://{ip}:{port}/axis/lpv?key={token}")).with("token", token.as_str()).with("enabled", c.get("lpv").get("enabled").b(true)).with("stats", crate::lpv::stats()))
         }),
         "recdays" => {
             // dates (YYYY-MM-DD, local) that have recordings for a camera within [start, end]

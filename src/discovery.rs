@@ -45,6 +45,15 @@ pub fn local_ipv4() -> Option<Ipv4Addr> {
     match s.local_addr().ok()?.ip() { IpAddr::V4(v) if !v.is_loopback() => Some(v), _ => None }
 }
 
+/// This computer's address as seen from `host`: the address of the network interface Windows/Linux
+/// would use to reach it (servers often have several — LAN, camera network, VPN). No packet is sent.
+pub fn ip_toward(host: &str) -> Option<Ipv4Addr> {
+    let h = host.trim(); if h.is_empty() { return None }
+    let target = if h.contains(':') { h.to_string() } else { format!("{h}:80") };
+    let s = UdpSocket::bind("0.0.0.0:0").ok()?; s.connect(target).ok()?;
+    match s.local_addr().ok()?.ip() { IpAddr::V4(v) if !v.is_loopback() && !v.is_unspecified() => Some(v), _ => None }
+}
+
 /// ONVIF WS-Discovery: multicast a Probe and collect ProbeMatches for `wait`.
 pub fn ws_discovery(wait: Duration) -> Vec<Json> {
     let mut found: BTreeMap<String, Json> = BTreeMap::new();

@@ -5,6 +5,12 @@ Every release lists **Added**, **Changed**, **Fixed** and **Known limitations** 
 
 ---
 
+## 0.0.46 — 2026-11-28
+
+### Fixed
+- **Camera couldn't reach the receiver address** ("Failed to connect to 172.30.1.106:8081"). On a server with several networks (LAN, camera network, VPN or remote access), IrisRS showed the address of the network used to reach the internet, which the cameras may not be able to reach. System settings → AI & license plates → Camera detections now lists a ready-made address **for each camera**, using the server address on the network that camera is on (`discovery::ip_toward`). `lpvinfo` returns `cameras:[{camera, name, camera_ip, server_ip, event_url, lpv_url}]`.
+- The page reminds you to allow the port in Windows Firewall if the camera still can't connect.
+
 ## 0.0.45 — 2026-11-28
 
 ### Added
