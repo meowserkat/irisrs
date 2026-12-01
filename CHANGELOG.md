@@ -5,6 +5,23 @@ Every release lists **Added**, **Changed**, **Fixed** and **Known limitations** 
 
 ---
 
+## 0.0.49
+
+### Synchronized export player
+- Every export ZIP now includes **player.html**, a player that plays all the exported cameras side by side, in sync. It needs no install; extract the ZIP and double-click `player.html` to open it in Edge, Chrome or Firefox.
+- Works with both export types:
+  - *one video per camera*: a gap in a recording keeps the other cameras in the right place.
+  - *original chunks*: the player switches from file to file automatically.
+- **Timeline**: shows where each camera has video. Click anywhere on it to jump to that time.
+- **Controls**: play/pause, ±10 s, frame step, speed 0.25×–8×, and the date and time in the IrisRS server's time zone.
+- **Missing video**: a camera with no video at that moment shows *no recording at this time*.
+- **Enlarge**: click a camera to enlarge it (and hear its audio); click it again or press Esc to go back to the grid.
+- **Keys**: Space plays/pauses, ←/→ jump 5 s, , and . step one frame.
+- **📷 Snapshot** saves a PNG with the camera name and time burned in.
+- **Requirements**:
+  - The videos must be extracted next to `player.html`; it can't play them inside a ZIP viewer.
+  - H.265 cameras only play in browsers with HEVC support, such as Edge or Safari.
+
 ## 0.0.48
 
 ### Exports

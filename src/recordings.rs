@@ -114,6 +114,9 @@ fn run_export(app: &App, id: i64, start: i64, end: i64, clips: &[Json], mode: &s
     let mut cams: Vec<String> = clips.iter().map(|c| c.get("camera").s("")).collect(); cams.dedup();
     let mut outputs: Vec<(PathBuf, String)> = vec![];
     let mut manifest = String::from("camera,file,start,end,bytes,sha256\n");
+    // for player.html: each piece of video → camera, file, absolute start/end, offset inside the file
+    let mut segs: Vec<Json> = vec![];
+    let seg = |cam: &str, file: &str, s: i64, e: i64, off: i64| Json::obj().with("cam", cam).with("file", file).with("s", s).with("e", e).with("off", off);
     for (ci, cam) in cams.iter().enumerate() {
         app.db.clips.update(id, |c| { c.set("progress", format!("camera {}/{}: {}", ci + 1, cams.len(), cam)); });
         let mine: Vec<&Json> = clips.iter().filter(|c| c.get("camera").s("") == *cam).collect();
@@ -126,14 +129,17 @@ fn run_export(app: &App, id: i64, start: i64, end: i64, clips: &[Json], mode: &s
                 let dst = dir.join(&rel);
                 let _ = std::fs::create_dir_all(dst.parent().unwrap());
                 std::fs::copy(&src, &dst).map_err(|e| format!("{}: {e}", src.display()))?;
+                segs.push(seg(cam, &rel, c.get("time").i(0), c.get("end").i(0), 0));
                 outputs.push((dst, rel));
             }
         } else {
             // one continuous MP4 per camera, trimmed to the requested range, no re-encoding
             let list = dir.join(format!(".{cam}.txt"));
             let mut txt = String::from("ffconcat version 1.0\n");
+            let mut off = 0i64; let mut pieces = vec![];
             for c in &mine {
                 let (cs, ce) = (c.get("time").i(0), c.get("end").i(0));
+                let (ps, pe) = (cs.max(start), ce.min(end)); pieces.push((ps, pe, off)); off += (pe - ps).max(0);
                 // absolute path: relative entries would be resolved against the list file's folder
                 let abs = std::path::absolute(c.get("path").s("")).map(|p| p.to_string_lossy().to_string()).unwrap_or(c.get("path").s(""));
                 txt += &format!("file '{}'\n", abs.replace('\\', "/").replace('\'', "'\\''"));
@@ -159,6 +165,7 @@ fn run_export(app: &App, id: i64, start: i64, end: i64, clips: &[Json], mode: &s
             if cancel.load(Ordering::Relaxed) { return Err("cancelled".into()) }
             if !status.map(|s| s.map(|s| s.success()).unwrap_or(false)).unwrap_or(false) { return Err(format!("{cam}: {}", err.trim())) }
             done_s += cam_s; set_pct(done_s / total);
+            for (ps, pe, o) in pieces { segs.push(seg(cam, &rel, ps, pe, o)); }
             outputs.push((out, rel));
         }
     }
@@ -170,6 +177,12 @@ fn run_export(app: &App, id: i64, start: i64, end: i64, clips: &[Json], mode: &s
     let mf = dir.join("manifest.csv");
     std::fs::write(&mf, manifest).map_err(|e| e.to_string())?;
     outputs.push((mf, "manifest.csv".into()));
+    // synchronized player: open player.html after extracting the ZIP
+    let names = Json::Arr(cams.iter().map(|c| Json::obj().with("cam", c.as_str()).with("name", app.cam_cfg(c).map(|x| x.get("name").s(c)).unwrap_or(c.clone()))).collect());
+    let data = Json::obj().with("start", start).with("end", end).with("tz", util::tz()).with("system", app.cfg().get("system_name").s("IrisRS")).with("cams", names).with("segs", Json::Arr(segs));
+    let ph = dir.join("player.html");
+    std::fs::write(&ph, include_str!("player.html").replace("/*DATA*/null", &data.dump().replace("</", "<\\/"))).map_err(|e| e.to_string())?;
+    outputs.push((ph, "player.html".into()));
     if cancel.load(Ordering::Relaxed) { return Err("cancelled".into()) }
     app.db.clips.update(id, |c| { c.set("progress", "creating ZIP"); c.set("percent", 96); });
     if let Err(e) = util::write_zip(zip, &outputs) {
