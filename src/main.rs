@@ -168,7 +168,7 @@ fn run(args: Vec<String>) {
             if tls::current().is_none() {
                 static TRIED: std::sync::Mutex<i64> = std::sync::Mutex::new(0);
                 let mut t = TRIED.lock().unwrap();
-                if util::now() - *t > 60 { *t = util::now(); if let Err(e) = tls::init(&a.db.dir, &a.cfg().get("system_name").s("IrisRS")) { a.log(2, "web", &format!("HTTPS is not available: {e}")); } }
+                if util::now() - *t > 60 { *t = util::now(); if let Err(e) = tls::init(&a.data, &a.cfg().get("system_name").s("IrisRS")) { a.log(2, "web", &format!("HTTPS is not available: {e}")); } }
             }
             tls::current()
         }));
