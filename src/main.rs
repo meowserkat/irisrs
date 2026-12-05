@@ -23,6 +23,7 @@ mod services;
 mod state;
 mod util;
 mod web;
+mod winsvc;
 
 use state::{App, CamState};
 use std::path::PathBuf;
@@ -45,20 +46,50 @@ pub fn sync_cameras(app: &Arc<App>) {
     }
 }
 
+/// Set when running as a Windows service (shown in the web interface).
+pub static AS_SERVICE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 fn main() {
     let args: Vec<String> = std::env::args().collect();
+    winsvc::kill_children_on_exit();
+    if args.iter().any(|a| a == "--service") {
+        // started by Windows: work in the program's folder (services start in System32)
+        if let Some(d) = std::env::current_exe().ok().and_then(|e| e.parent().map(|p| p.to_path_buf())) { let _ = std::env::set_current_dir(d); }
+        AS_SERVICE.store(true, Ordering::Relaxed);
+        let a2 = args.clone();
+        let r = winsvc::run(Box::new(move || run(a2.clone())), Box::new(|| { rtmp::stop_all(); }));
+        if let Err(e) = r { eprintln!("{e}\nUse --install-service to install IrisRS as a Windows service."); std::process::exit(1) }
+        return;
+    }
+    run(args)
+}
+
+fn cfg_path_of(args: &[String]) -> PathBuf {
+    let takes_value = ["--export-config", "--import-config", "--analyze", "--config"];
+    let explicit = args.iter().position(|a| a == "--config").and_then(|i| args.get(i + 1)).cloned();
+    PathBuf::from(explicit.unwrap_or_else(|| args.iter().enumerate().skip(1)
+        .find(|(i, a)| !a.starts_with("--") && a.ends_with(".json") && !takes_value.contains(&args[i - 1].as_str())).map(|(_, a)| a.clone()).unwrap_or("irisrs.json".into())))
+}
+
+fn run(args: Vec<String>) {
+    let svc = |r: Result<String, String>| { match r { Ok(m) => println!("{m}"), Err(e) => { eprintln!("{e}"); std::process::exit(1) } } };
+    if args.iter().any(|a| a == "--install-service") {
+        let p = cfg_path_of(&args); let c = config::load(&p);
+        return svc(winsvc::install(&p, c.get("web").get("port").i(8081)));
+    }
+    if args.iter().any(|a| a == "--uninstall-service") { return svc(winsvc::uninstall()) }
+    if args.iter().any(|a| a == "--start-service") { return svc(winsvc::control("start")) }
+    if args.iter().any(|a| a == "--stop-service") { return svc(winsvc::control("stop")) }
+    if args.iter().any(|a| a == "--service-status") { return svc(winsvc::control("query")) }
     if args.iter().any(|a| a == "--version" || a == "-V") { println!("irisrs {VERSION}"); return }
     if args.iter().any(|a| a == "--help" || a == "-h") {
-        println!("irisrs {VERSION}\nUsage: irisrs [config.json] [--analyze image.jpg]\n  Starts the NVR (web UI on the configured port, default 8081).\n  --analyze  run the configured AI provider on one image and print objects/plates.\n  --print-default-config  print the default configuration.\n  --install-ffmpeg  download a portable ffmpeg into the IrisRS folder (Windows).\n  --export-config [file] [--no-secrets]  save the configuration to a file.\n  --import-config file [--merge]        load a configuration (replace, or merge cameras/groups/etc.).");
+        println!("irisrs {VERSION}\nUsage: irisrs [config.json] [--analyze image.jpg]\n  Starts the NVR (web UI on the configured port, default 8081).\n  --analyze  run the configured AI provider on one image and print objects/plates.\n  --print-default-config  print the default configuration.\n  --install-ffmpeg  download a portable ffmpeg into the IrisRS folder (Windows).\n  --export-config [file] [--no-secrets]  save the configuration to a file.\n  --import-config file [--merge]        load a configuration (replace, or merge cameras/groups/etc.).\n\nWindows service (administrator command prompt):\n  --install-service [config.json]  install IrisRS as a service that starts with Windows (and start it)\n  --uninstall-service              remove the service (settings and recordings are kept)\n  --start-service / --stop-service / --service-status");
         return;
     }
     if args.iter().any(|a| a == "--print-default-config") { println!("{}", config::DEFAULT); return }
     if args.iter().any(|a| a == "--install-ffmpeg") { match portable::install_ffmpeg() { Ok(p) => println!("ffmpeg ready: {p}"), Err(e) => { eprintln!("{e}"); std::process::exit(1) } } return }
     // config file = first *.json argument that is not the value of an option
-    let takes_value = ["--export-config", "--import-config", "--analyze", "--config"];
-    let explicit = args.iter().position(|a| a == "--config").and_then(|i| args.get(i + 1)).cloned();
-    let cfg_path = PathBuf::from(explicit.unwrap_or_else(|| args.iter().enumerate().skip(1)
-        .find(|(i, a)| !a.starts_with("--") && a.ends_with(".json") && !takes_value.contains(&args[i - 1].as_str())).map(|(_, a)| a.clone()).unwrap_or("irisrs.json".into())));
+    let cfg_path = cfg_path_of(&args);
     util::apply_tz(&json::Json::obj()); // computer's time zone for the first log lines
     let cfg = config::load(&cfg_path);
     util::apply_tz(&cfg);
@@ -106,7 +137,7 @@ fn main() {
         if !r.error.is_empty() { eprintln!("error: {}", r.error) }
         return;
     }
-    app.log(0, "system", &format!("IrisRS {VERSION} starting"));
+    app.log(0, "system", &format!("IrisRS {VERSION} starting{}", if AS_SERVICE.load(Ordering::Relaxed) { " as a Windows service" } else { "" }));
     // chunks left "recording" by a crash / power loss / killed process: close them using the file itself
     for c in app.db.clips.query(|c| c.get("recording").b(false), 100_000) {
         let m = std::fs::metadata(c.get("path").s("")).ok();

@@ -391,7 +391,7 @@ pub fn json_cmd(app: &Arc<App>, r: &Request, b: &Json) -> Json {
     }
     let Some(a) = authenticate(app, r, b) else { return fail("authentication required") };
     macro_rules! need_admin { ($e:expr) => { if a.admin { $e } else { fail("admin required") } } }
-    const READ_ONLY: &[&str] = &["timestatus", "soundlist", "rtmpstatus", "recdays", "fsbrowse", "campresets", "presetfill", "camget", "recsearch", "exportjobs", "timeline", "layouts", "status", "camlist", "alertlist", "cliplist", "objects", "plates", "log", "dbreport", "alarmlist", "health", "stats", "audit", "bookmarks", "cases"];
+    const READ_ONLY: &[&str] = &["svcstatus", "timestatus", "soundlist", "rtmpstatus", "recdays", "fsbrowse", "campresets", "presetfill", "camget", "recsearch", "exportjobs", "timeline", "layouts", "status", "camlist", "alertlist", "cliplist", "objects", "plates", "log", "dbreport", "alarmlist", "health", "stats", "audit", "bookmarks", "cases"];
     if !READ_ONLY.contains(&cmd.as_str()) || (cmd == "status" && (!b.get("signal").is_null() || !b.get("profile").is_null())) || cmd == "search" {
         let mut d = b.clone(); if let Json::Obj(m) = &mut d { m.remove("session"); m.remove("response"); m.remove("pw"); m.remove("pass"); } crate::config::redact(&mut d);
         crate::security::audit(app, &a.user, &r.peer, &cmd, &d);
@@ -801,6 +801,7 @@ fn json_cmd_tools(app: &Arc<App>, r: &Request, b: &Json, a: &Auth, cmd: &str) ->
         }),
         "rtmpstatus" => ok(crate::rtmp::status()),
         "timestatus" => ok(crate::ntp::status(app)),
+        "svcstatus" => ok(Json::obj().with("as_service", crate::AS_SERVICE.load(Ordering::Relaxed)).with("installed", crate::winsvc::state()).with("windows", cfg!(windows))),
         "timesync" => need_admin!(match crate::ntp::sync(app) { Ok(j) => ok(j), Err(e) => fail(&e) }),
         "timetest" => need_admin!(match crate::ntp::query(&b.get("server").s("")) { Ok((o, d, s)) => ok(Json::obj().with("offset_ms", o).with("delay_ms", d).with("stratum", s as i64)), Err(e) => fail(&e) }),
         "axistime" => need_admin!(axis_time(app, &b.get("camera").s(""))),

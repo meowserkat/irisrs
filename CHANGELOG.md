@@ -5,6 +5,22 @@ Every release lists **Added**, **Changed**, **Fixed** and **Known limitations** 
 
 ---
 
+## 0.0.50
+
+### Windows service
+- IrisRS can run as a **Windows service** that starts automatically with Windows Server, before anyone logs in, and keeps running after you log off.
+  - **`install-service.cmd`**: asks for administrator rights, closes a running IrisRS window, installs the service as "IrisRS NVR" and starts it.
+    - The service is set to automatic (delayed) start.
+    - It restarts automatically on failure: after 10 s, then 10 s, then 60 s.
+    - A Windows Firewall rule is added for the web interface.
+  - **`uninstall-service.cmd`** removes the service and its firewall rule. Settings and recordings are kept.
+  - Command line: `--install-service [config.json]`, `--uninstall-service`, `--start-service`, `--stop-service`, `--service-status`.
+  - The service works in the IrisRS folder and uses the settings file chosen at install time.
+  - A normal Windows stop or shutdown stops recordings and RTMP streams cleanly.
+- `build.cmd` stops the service before building, because a running program can't be replaced, then starts the new version.
+- System settings → General → **Windows service** shows whether IrisRS is running as a service.
+- On Windows, ffmpeg processes now always end together with IrisRS. Before, closing the IrisRS window or a crash could leave ffmpeg running and holding cameras or files.
+
 ## 0.0.49
 
 ### Synchronized export player

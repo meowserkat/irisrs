@@ -5,6 +5,16 @@ rem This tries the normal build, then progressively safer settings, until one wo
 setlocal
 cd /d "%~dp0"
 
+rem IrisRS installed as a Windows service: stop it so the program file can be replaced, start it again afterwards
+set SVC=
+sc query IrisRS 2>nul | find "RUNNING" >nul && (
+  echo Stopping the IrisRS service for the build...
+  sc stop IrisRS >nul || (echo Could not stop the IrisRS service - run build.cmd as administrator.& exit /b 1)
+  set SVC=1
+  timeout /t 5 /nobreak >nul
+)
+
+
 echo [1/5] Normal release build...
 cargo build --release && (set STEP=1 normal& goto ok)
 
@@ -25,6 +35,7 @@ cargo build --release && (set STEP=5 no optimization& goto ok)
 
 echo.
 echo BUILD FAILED on every setting. Copy the messages above and send them.
+if defined SVC sc start IrisRS >nul
 exit /b 1
 
 :ok
@@ -32,5 +43,7 @@ echo.
 echo ================================================================
 echo  Build OK  (step %STEP%)
 echo  Start IrisRS with:  .\target\release\irisrs.exe
+echo  or install it as a Windows service:  install-service.cmd
 echo ================================================================
+if defined SVC (sc start IrisRS >nul && echo  IrisRS service restarted with the new version.)
 exit /b 0

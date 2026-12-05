@@ -30,6 +30,24 @@ folder, then the system PATH. `irisrs --install-ffmpeg` downloads it manually.
 IrisRS refuses to start a second copy (from any folder) and tells you the running one's address.
 The lock is released automatically if IrisRS exits or crashes.
 
+## Running as a Windows service (start with Windows)
+
+1. Build IrisRS (`build.cmd`) and close any IrisRS window that is running.
+2. Double-click **`install-service.cmd`** in the IrisRS folder and allow the administrator prompt. It installs the service and starts it.
+   - The service is listed as **"IrisRS NVR"** in `services.msc`.
+   - It starts automatically with Windows, shortly after boot, before anyone logs in.
+   - It keeps running after you log off.
+   - Windows restarts it if it stops unexpectedly: after 10 s, then 10 s, then 60 s.
+   - A Windows Firewall rule lets other computers reach the web interface.
+3. Open the web interface as usual: `http://<server>:8081/`. System settings → General → Windows service shows whether it is running as a service.
+
+- **Updating:** run `build.cmd` from an administrator command prompt. It stops the service, builds, and starts the new version.
+- **Removing:** run **`uninstall-service.cmd`**. Settings and recordings are kept.
+- **Command line** (administrator): `irisrs.exe --install-service [irisrs.json]`, `--uninstall-service`, `--start-service`, `--stop-service`, `--service-status`.
+- **Account:** the service runs as the Local System account.
+  - Storage on another computer must use a network path such as `\\nas\cctv`. Mapped drive letters like `Z:` do not exist for services.
+  - The NAS share must allow the server's computer account, or change the service's "Log on" account in `services.msc`.
+
 ## Updating to a new version
 Your settings (`irisrs.json`) and recordings/database (`data\`) are never included in the release
 zip, so updating cannot overwrite them.
