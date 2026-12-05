@@ -53,8 +53,11 @@ fn main() {
     let args: Vec<String> = std::env::args().collect();
     winsvc::kill_children_on_exit();
     if args.iter().any(|a| a == "--service") {
-        // started by Windows: work in the program's folder (services start in System32)
-        if let Some(d) = std::env::current_exe().ok().and_then(|e| e.parent().map(|p| p.to_path_buf())) { let _ = std::env::set_current_dir(d); }
+        // started by Windows (services start in System32): work in the settings file's folder
+        // (C:\ProgramData\IrisRS when installed by the setup program), else the program's folder
+        let cfgdir = args.iter().position(|a| a == "--config").and_then(|i| args.get(i + 1)).and_then(|c| PathBuf::from(c).parent().map(|p| p.to_path_buf())).filter(|p| p.is_absolute());
+        let _ = std::fs::create_dir_all(cfgdir.clone().unwrap_or_default());
+        if let Some(d) = cfgdir.or_else(|| std::env::current_exe().ok().and_then(|e| e.parent().map(|p| p.to_path_buf()))) { let _ = std::env::set_current_dir(d); }
         AS_SERVICE.store(true, Ordering::Relaxed);
         let a2 = args.clone();
         let r = winsvc::run(Box::new(move || run(a2.clone())), Box::new(|| { rtmp::stop_all(); }));

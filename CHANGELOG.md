@@ -5,6 +5,23 @@ Every release lists **Added**, **Changed**, **Fixed** and **Known limitations** 
 
 ---
 
+## 0.0.51
+
+### Windows setup program
+- **IrisRS-Setup-<version>.exe** is a single download that installs IrisRS on a Windows server with nothing else installed: no Rust, no build tools, no ffmpeg or curl needed.
+  - Installs to `C:\Program Files\IrisRS`, with `ffmpeg.exe` and `curl.exe` bundled.
+  - Settings and the database go to `C:\ProgramData\IrisRS`. Recordings go to `C:\irisrs_recordings` by default.
+  - Registers and starts the **"IrisRS NVR"** Windows service, set to start automatically with Windows and restart on failure, and adds a firewall rule for the web interface.
+  - Adds Start menu shortcuts: web interface, settings folder, uninstall.
+  - Listed in **Apps & features** with an uninstaller.
+    - The uninstaller removes the service, firewall rule and program.
+    - It asks whether to also delete the settings and database; the default is to keep them.
+    - Recordings are never deleted.
+  - **Upgrading:** run a newer setup program. It stops the service, replaces the program and starts it again; settings and recordings are kept.
+  - Silent install and uninstall for scripted installs: `IrisRS-Setup-<version>.exe /S`, `uninstall.exe /S`.
+- The setup program is built automatically on GitHub's Windows build machines. Each build is test-installed there first: the service must start, the web interface must answer, a stop/start must work, and the uninstall must work. Builds are published as GitHub releases.
+- When run as a service with a settings file in another folder, IrisRS keeps its `data` folder next to the settings file.
+
 ## 0.0.50
 
 ### Windows service
