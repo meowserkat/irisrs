@@ -111,26 +111,66 @@ fn need_admin() -> Result<(), String> {
 pub fn install(cfg_path: &std::path::Path, port: i64) -> Result<String, String> {
     need_admin()?;
     let exe = std::env::current_exe().map_err(|e| e.to_string())?;
-    let cfg = std::path::absolute(cfg_path).map_err(|e| e.to_string())?;
-    if sc(&["query", NAME]).0 { let _ = sc(&["stop", NAME]); std::thread::sleep(std::time::Duration::from_secs(3)); let _ = sc(&["delete", NAME]); std::thread::sleep(std::time::Duration::from_secs(1)); }
+    let mut cfg = std::path::absolute(cfg_path).map_err(|e| e.to_string())?;
+    let exists = sc(&["query", NAME]).0;
+    // first install by the setup program on a server that ran IrisRS from a folder before (e.g. D:\irisrs):
+    // keep using those settings instead of starting empty
+    if !exists && !cfg.is_file() {
+        if let Some(old) = ('C'..='Z').map(|d| std::path::PathBuf::from(format!("{d}:\\irisrs\\irisrs.json"))).find(|p| p.is_file()) { cfg = old; }
+    }
+    if exists {
+        // upgrade: keep using the settings file the existing service uses (cameras, users, database stay)
+        if let Some(old) = existing_config() { if old.is_file() && old != cfg && !cfg.is_file() { cfg = old; } }
+        stop_and_wait();
+    }
     let bin = format!("\"{}\" --service --config \"{}\"", exe.display(), cfg.display());
-    let (ok, out) = sc(&["create", NAME, "binPath=", &bin, "start=", "delayed-auto", "DisplayName=", "IrisRS NVR"]);
-    if !ok { return Err(format!("could not create the service: {out}")) }
+    if exists {
+        // change the existing service in place (deleting and re-creating fails while anything still has it open)
+        let (ok, out) = sc(&["config", NAME, "binPath=", &bin, "start=", "delayed-auto", "DisplayName=", "IrisRS NVR"]);
+        if !ok { return Err(format!("could not update the service: {out}")) }
+    } else {
+        let mut last = String::new();
+        for _ in 0..15 {
+            let (ok, out) = sc(&["create", NAME, "binPath=", &bin, "start=", "delayed-auto", "DisplayName=", "IrisRS NVR"]);
+            if ok { last.clear(); break }
+            last = out;
+            // 1072 = still "marked for deletion": wait for Windows to finish removing the old one
+            if !last.contains("1072") { break }
+            std::thread::sleep(std::time::Duration::from_secs(2));
+        }
+        if !last.is_empty() { return Err(format!("could not create the service: {last}{}", if last.contains("1072") { " — close the Services window (services.msc) and Task Manager, or restart Windows, then run setup again" } else { "" })) }
+    }
     let _ = sc(&["description", NAME, "IrisRS video surveillance (NVR): records cameras and serves the web interface."]);
     // restart after 10 s, 10 s, then 60 s; the failure count resets after a day
     let _ = sc(&["failure", NAME, "reset=", "86400", "actions=", "restart/10000/restart/10000/restart/60000"]);
     let _ = sc(&["failureflag", NAME, "1"]);
     let _ = std::process::Command::new("netsh").args(["advfirewall", "firewall", "delete", "rule", "name=IrisRS"]).output();
     let _ = std::process::Command::new("netsh").args(["advfirewall", "firewall", "add", "rule", "name=IrisRS", "dir=in", "action=allow", &format!("program={}", exe.display()), "enable=yes"]).output();
-    let (started, out) = sc(&["start", NAME]);
+    let (mut started, mut out) = (false, String::new());
+    for _ in 0..3 { (started, out) = sc(&["start", NAME]); if started || out.contains("1056") { started = true; break } std::thread::sleep(std::time::Duration::from_secs(3)); } // 1056 = already running
     Ok(format!("Service \"{NAME}\" installed: starts automatically with Windows and restarts if it stops unexpectedly.\nProgram: {}\nSettings: {}\n{}\nWeb interface: http://localhost:{port}/",
         exe.display(), cfg.display(), if started { "The service is running.".to_string() } else { format!("The service did not start: {out}") }))
+}
+
+/// Settings file of the installed service (from its "--config" argument), if any.
+fn existing_config() -> Option<std::path::PathBuf> {
+    let (ok, out) = sc(&["qc", NAME]); if !ok { return None }
+    let line = out.lines().find(|l| l.contains("BINARY_PATH_NAME"))?;
+    let rest = line.split_once("--config")?.1.trim();
+    let p = rest.strip_prefix('"').map(|r| r.split('"').next().unwrap_or("")).unwrap_or(rest.split_whitespace().next().unwrap_or(""));
+    if p.is_empty() { None } else { Some(std::path::PathBuf::from(p)) }
+}
+
+/// Stop the service and wait (up to 30 s) until Windows reports it stopped.
+fn stop_and_wait() {
+    let _ = sc(&["stop", NAME]);
+    for _ in 0..30 { if sc(&["query", NAME]).1.contains("STOPPED") { return } std::thread::sleep(std::time::Duration::from_secs(1)); }
 }
 
 pub fn uninstall() -> Result<String, String> {
     need_admin()?;
     if !sc(&["query", NAME]).0 { return Ok(format!("Service \"{NAME}\" is not installed.")) }
-    let _ = sc(&["stop", NAME]); std::thread::sleep(std::time::Duration::from_secs(3));
+    stop_and_wait();
     let (ok, out) = sc(&["delete", NAME]);
     let _ = std::process::Command::new("netsh").args(["advfirewall", "firewall", "delete", "rule", "name=IrisRS"]).output();
     if ok { Ok(format!("Service \"{NAME}\" removed. Your settings and recordings are untouched.")) } else { Err(out) }

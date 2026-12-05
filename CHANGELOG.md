@@ -5,6 +5,17 @@ Every release lists **Added**, **Changed**, **Fixed** and **Known limitations** 
 
 ---
 
+## 0.0.53
+
+### Setup program fixes
+- **Installing over a previous version failed** with "The IrisRS service could not be installed or started (code 1)".
+  - The old service was deleted and created again straight away, which Windows refuses while anything still has the service open.
+  - The existing service is now updated in place: stopped, waited for, pointed at the new program, then started.
+  - A brand-new service waits for Windows to finish removing an old one before it is created.
+- **Upgrading keeps your existing settings.** If the service already used a settings file, for example `D:\irisrs\irisrs.json` from `install-service.cmd`, the upgraded service keeps using it, so cameras, users and the database stay.
+  - On a first install, an existing `\irisrs\irisrs.json` on any drive (C: to Z:) is used instead of starting with empty settings.
+- The automatic build now also test-installs over a running install and checks that the service and web interface come back.
+
 ## 0.0.52
 
 ### Fixes
