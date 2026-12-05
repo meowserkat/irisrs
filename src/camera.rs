@@ -327,7 +327,10 @@ fn rec_tick(app: &Arc<App>, st: &CamState, cfg: &Json, short: &str, rs: &mut Rec
         // rotate on clock-aligned boundaries (e.g. :00 :15 :30 :45) and at local midnight (new date folder)
         let now_l = util::now() + util::tz(); let start_l = r.start + util::tz();
         let crossed = now_l / chunk != start_l / chunk || now_l / 86400 != start_l / 86400;
-        if !want || dead || crossed || util::now() - r.start >= chunk {
+        // recording folder changed in Storage settings: start the next piece in the new folder now
+        let moved = !r.path.starts_with(app.folder(&cfg.get("record").get("folder").s("new")));
+        if moved { app.log(0, short, "recording folder changed — continuing in the new folder"); }
+        if !want || dead || crossed || moved || util::now() - r.start >= chunk {
             let r = rs.rec.take().unwrap(); let ran = util::now() - r.start;
             match stop_rec(app, r) {
                 Ok(()) if !dead || ran >= 20 => { if rs.fails > 0 || !st.status.lock().unwrap().rec_error.is_empty() { app.log(0, short, if rs.use_sub { "recording is working (secondary stream)" } else { "recording is working again" }); } rs.fails = 0; st.status.lock().unwrap().rec_error.clear(); }

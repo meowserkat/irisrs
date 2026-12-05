@@ -5,6 +5,14 @@ Every release lists **Added**, **Changed**, **Fixed** and **Known limitations** 
 
 ---
 
+## 0.0.52
+
+### Fixes
+- **Changing the recordings drive or folder didn't take effect.** On the Storage settings page, the green **Save** button at the bottom saved the whole settings page and ignored the storage form.
+  - If you had already saved the storage form with its own button, the bottom Save put the old folders, such as `C:\irisrs_recordings`, back.
+  - The bottom Save now saves the storage form, and the settings page no longer holds an old copy of the folders.
+- **A folder change now applies straight away.** Cameras that are recording finish the current piece and continue in the new folder within a few seconds. Before, they waited until the piece ended, up to 15 minutes later. Recordings already on the old drive stay there and remain searchable.
+
 ## 0.0.51
 
 ### Windows setup program
