@@ -77,18 +77,18 @@ Section "IrisRS" SecMain
   File "${STAGE}\LICENSE-ffmpeg.txt"
   WriteUninstaller "$INSTDIR\uninstall.exe"
 
-  CreateDirectory "$COMMONAPPDATA\IrisRS"
+  CreateDirectory "$APPDATA\IrisRS"
   DetailPrint "Installing the IrisRS NVR Windows service..."
-  nsExec::ExecToLog '"$INSTDIR\irisrs.exe" --install-service "$COMMONAPPDATA\IrisRS\irisrs.json"'
+  nsExec::ExecToLog '"$INSTDIR\irisrs.exe" --install-service "$APPDATA\IrisRS\irisrs.json"'
   Pop $0
   ${If} $0 != 0
-    MessageBox MB_ICONEXCLAMATION "The IrisRS service could not be installed or started (code $0). See the details above. You can try again later from an administrator command prompt:$\r$\n$\"$INSTDIR\irisrs.exe$\" --install-service $\"$COMMONAPPDATA\IrisRS\irisrs.json$\""
+    MessageBox MB_ICONEXCLAMATION "The IrisRS service could not be installed or started (code $0). See the details above. You can try again later from an administrator command prompt:$\r$\n$\"$INSTDIR\irisrs.exe$\" --install-service $\"$APPDATA\IrisRS\irisrs.json$\""
   ${EndIf}
 
   ; Start menu
   CreateDirectory "$SMPROGRAMS\IrisRS"
   WriteINIStr "$SMPROGRAMS\IrisRS\IrisRS web interface.url" "InternetShortcut" "URL" "http://localhost:8081/"
-  CreateShortcut "$SMPROGRAMS\IrisRS\IrisRS settings folder.lnk" "$COMMONAPPDATA\IrisRS"
+  CreateShortcut "$SMPROGRAMS\IrisRS\IrisRS settings folder.lnk" "$APPDATA\IrisRS"
   CreateShortcut "$SMPROGRAMS\IrisRS\Uninstall IrisRS.lnk" "$INSTDIR\uninstall.exe"
 
   ; Apps & features
@@ -129,7 +129,7 @@ Section "Uninstall"
   DeleteRegKey HKLM "${UNKEY}"
 
   ; settings and database: kept unless the user says otherwise (silent uninstall keeps them)
-  MessageBox MB_YESNO|MB_ICONQUESTION|MB_DEFBUTTON2 "Also delete the IrisRS settings, cameras, users and database in $COMMONAPPDATA\IrisRS?$\r$\n$\r$\nChoose No to keep them for a later reinstall. Recordings (C:\irisrs_recordings or your chosen folders) are never deleted." /SD IDNO IDNO keep
-    RMDir /r "$COMMONAPPDATA\IrisRS"
+  MessageBox MB_YESNO|MB_ICONQUESTION|MB_DEFBUTTON2 "Also delete the IrisRS settings, cameras, users and database in $APPDATA\IrisRS?$\r$\n$\r$\nChoose No to keep them for a later reinstall. Recordings (C:\irisrs_recordings or your chosen folders) are never deleted." /SD IDNO IDNO keep
+    RMDir /r "$APPDATA\IrisRS"
   keep:
 SectionEnd
