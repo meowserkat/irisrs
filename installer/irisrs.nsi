@@ -30,7 +30,7 @@ VIAddVersionKey "LegalCopyright" "IrisRS"
 !define MUI_WELCOMEPAGE_TITLE "IrisRS ${VERSION} setup"
 !define MUI_WELCOMEPAGE_TEXT "This installs IrisRS, a video surveillance recorder (NVR), as a Windows service that starts automatically with Windows.$\r$\n$\r$\nEverything it needs is included (ffmpeg and curl) — nothing else has to be installed.$\r$\n$\r$\nIf IrisRS is already installed, it is upgraded: settings, cameras and recordings are kept."
 !define MUI_FINISHPAGE_TITLE "IrisRS is installed and running"
-!define MUI_FINISHPAGE_TEXT "IrisRS runs as the Windows service $\"IrisRS NVR$\" and starts automatically with Windows.$\r$\n$\r$\nWeb interface: http://localhost:8081/ (or http://<this server's address>:8081/ from other computers).$\r$\n$\r$\nSettings and database: C:\ProgramData\IrisRS$\r$\nRecordings (default): C:\irisrs_recordings"
+!define MUI_FINISHPAGE_TEXT "IrisRS runs as the Windows service $\"IrisRS NVR$\" and starts automatically with Windows.$\r$\n$\r$\nWeb interface: https://localhost:8081/ (or https://<this server's address>:8081/ from other computers).$\r$\n$\r$\nSettings and database: C:\ProgramData\IrisRS$\r$\nRecordings (default): C:\irisrs_recordings"
 !define MUI_FINISHPAGE_RUN
 !define MUI_FINISHPAGE_RUN_TEXT "Open the IrisRS web interface"
 !define MUI_FINISHPAGE_RUN_FUNCTION OpenWeb
@@ -54,7 +54,7 @@ Function un.onInit
 FunctionEnd
 
 Function OpenWeb
-  ExecShell "open" "http://localhost:8081/"
+  ExecShell "open" "https://localhost:8081/"
 FunctionEnd
 
 Section "IrisRS" SecMain
@@ -87,7 +87,7 @@ Section "IrisRS" SecMain
 
   ; Start menu
   CreateDirectory "$SMPROGRAMS\IrisRS"
-  WriteINIStr "$SMPROGRAMS\IrisRS\IrisRS web interface.url" "InternetShortcut" "URL" "http://localhost:8081/"
+  WriteINIStr "$SMPROGRAMS\IrisRS\IrisRS web interface.url" "InternetShortcut" "URL" "https://localhost:8081/"
   CreateShortcut "$SMPROGRAMS\IrisRS\IrisRS settings folder.lnk" "$APPDATA\IrisRS"
   CreateShortcut "$SMPROGRAMS\IrisRS\Uninstall IrisRS.lnk" "$INSTDIR\uninstall.exe"
 
@@ -99,7 +99,7 @@ Section "IrisRS" SecMain
   WriteRegStr HKLM "${UNKEY}" "InstallLocation" "$INSTDIR"
   WriteRegStr HKLM "${UNKEY}" "UninstallString" '"$INSTDIR\uninstall.exe"'
   WriteRegStr HKLM "${UNKEY}" "QuietUninstallString" '"$INSTDIR\uninstall.exe" /S'
-  WriteRegStr HKLM "${UNKEY}" "URLInfoAbout" "http://localhost:8081/"
+  WriteRegStr HKLM "${UNKEY}" "URLInfoAbout" "https://localhost:8081/"
   WriteRegDWORD HKLM "${UNKEY}" "NoModify" 1
   WriteRegDWORD HKLM "${UNKEY}" "NoRepair" 1
   WriteRegDWORD HKLM "${UNKEY}" "EstimatedSize" 200000

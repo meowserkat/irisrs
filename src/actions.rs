@@ -141,7 +141,7 @@ pub fn base_url(app: &App) -> String {
     let pu = w.get("public_url").s("").trim().trim_end_matches('/').to_string();
     if !pu.is_empty() { return pu }
     let ip = crate::discovery::local_ipv4().map(|i| i.to_string()).unwrap_or("localhost".into());
-    format!("http://{ip}:{}", w.get("port").i(8081))
+    format!("{}://{ip}:{}", if w.get("https").b(true) { "https" } else { "http" }, w.get("port").i(8081))
 }
 
 static LAST_MAIL: std::sync::Mutex<Vec<(String, i64)>> = std::sync::Mutex::new(Vec::new());

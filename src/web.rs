@@ -4,7 +4,7 @@ use crate::http::{Body, Request, Response};
 use crate::json::Json;
 use crate::state::{App, CamCmd, Session};
 use crate::util;
-use std::io::{Read, Seek, SeekFrom, Write};
+use std::io::{Read, Seek, SeekFrom};
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 
@@ -801,6 +801,18 @@ fn json_cmd_tools(app: &Arc<App>, r: &Request, b: &Json, a: &Auth, cmd: &str) ->
         }),
         "rtmpstatus" => ok(crate::rtmp::status()),
         "timestatus" => ok(crate::ntp::status(app)),
+        "tlsinfo" => need_admin!(ok(crate::tls::info().with("enabled", app.cfg().get("web").get("https").b(true)).with("this_https", r.tls))),
+        "tlsupload" => need_admin!({
+            let d = |k: &str| util::b64_decode(&b.get(k).s(""));
+            match crate::tls::upload(&d("cert"), &d("key"), &d("pfx"), &b.get("password").s("")) {
+                Ok(i) => { app.log(1, "web", &format!("HTTPS certificate replaced by {} ({})", a.user, i.get("subject").s(""))); ok(i) }
+                Err(e) => fail(&e),
+            }
+        }),
+        "tlsselfsigned" => need_admin!(match crate::tls::make_self_signed(&app.cfg().get("system_name").s("IrisRS")) {
+            Ok(()) => { app.log(1, "web", &format!("new self-signed HTTPS certificate created by {}", a.user)); ok(crate::tls::info()) }
+            Err(e) => fail(&e),
+        }),
         "svcstatus" => ok(Json::obj().with("as_service", crate::AS_SERVICE.load(Ordering::Relaxed)).with("installed", crate::winsvc::state()).with("windows", cfg!(windows))),
         "timesync" => need_admin!(match crate::ntp::sync(app) { Ok(j) => ok(j), Err(e) => fail(&e) }),
         "timetest" => need_admin!(match crate::ntp::query(&b.get("server").s("")) { Ok((o, d, s)) => ok(Json::obj().with("offset_ms", o).with("delay_ms", d).with("stratum", s as i64)), Err(e) => fail(&e) }),

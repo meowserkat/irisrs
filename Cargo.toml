@@ -1,11 +1,15 @@
 [package]
 name = "irisrs"
-version = "0.0.53"
+version = "0.0.54"
 edition = "2021"
 description = "Blue-Iris-style video surveillance NVR with object recognition and license plate tracking"
 license = "MIT"
 
 [dependencies]
+p12-keystore = "0.4.2"
+rcgen = { version = "0.14.11", default-features = false, features = ["crypto", "pem", "ring"] }
+rustls = { version = "0.23.48", default-features = false, features = ["ring", "std", "tls12"] }
+rustls-pemfile = "2.2.0"
 
 [profile.release]
 # No whole-program LTO and several codegen units: rustc on Windows crashed with

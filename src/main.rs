@@ -23,6 +23,7 @@ mod services;
 mod state;
 mod util;
 mod web;
+mod tls;
 mod winsvc;
 
 use state::{App, CamState};
@@ -157,6 +158,23 @@ fn run(args: Vec<String>) {
     ntp::start(app.clone());
     let w = app.cfg().get("web").clone();
     let addr = format!("{}:{}", w.get("bind").s("0.0.0.0"), w.get("port").i(8081));
-    app.log(0, "web", &format!("web server listening on http://{addr}/"));
+    {
+        // HTTPS (on by default): certificate loaded or created on first use; turning it off/on in settings applies at once
+        let a = app.clone();
+        let _ = http::HTTPS.set(Box::new(move || {
+            let w = a.cfg().get("web").clone();
+            http::HTTP_REDIRECT.store(w.get("http_redirect").b(true), Ordering::Relaxed);
+            if !w.get("https").b(true) { return None }
+            if tls::current().is_none() {
+                static TRIED: std::sync::Mutex<i64> = std::sync::Mutex::new(0);
+                let mut t = TRIED.lock().unwrap();
+                if util::now() - *t > 60 { *t = util::now(); if let Err(e) = tls::init(&a.db.dir, &a.cfg().get("system_name").s("IrisRS")) { a.log(2, "web", &format!("HTTPS is not available: {e}")); } }
+            }
+            tls::current()
+        }));
+    }
+    let https = http::HTTPS.get().and_then(|f| f()).is_some();
+    app.log(0, "web", &format!("web server listening on {}://{addr}/{}", if https { "https" } else { "http" }, if https { " (plain http:// on the same port is redirected)" } else { "" }));
+    if https { if let Some(d) = tls::days_left() { if d < 30 { app.log(if d < 0 { 2 } else { 1 }, "web", &if d < 0 { "the HTTPS certificate has expired — upload a new one or create a new self-signed one (System settings → Web server)".to_string() } else { format!("the HTTPS certificate expires in {d} day(s)") }); } } }
     if let Err(e) = http::serve(&addr, web::handler(app.clone())) { app.log(2, "web", &format!("cannot bind {addr}: {e}")); std::process::exit(1) }
 }

@@ -5,6 +5,25 @@ Every release lists **Added**, **Changed**, **Fixed** and **Known limitations** 
 
 ---
 
+## 0.0.54
+
+### HTTPS web interface
+- The web interface now uses **HTTPS** by default, on the same port as before (8081).
+  - On first start IrisRS makes a **self-signed certificate** for this computer's name, `localhost` and its IP address, valid for 10 years.
+  - Browsers warn about a self-signed certificate once; click *Advanced → Continue*.
+- **Upload your own certificate** in System settings → General → HTTPS. It takes effect immediately, with no restart.
+  - Accepts a **.pfx / .p12** file with its password (a Windows certificate export), or a **PEM certificate** (with intermediate certificates appended) plus its **private key**.
+  - The certificate is checked before it is used: a wrong password or a key that doesn't match the certificate is refused, and the working certificate stays. The previous certificate is kept as `data/tls/cert.previous.pem`.
+  - The settings page shows the certificate's name, issuer, alternative names and expiry date. The log warns 30 days before it expires.
+  - **↻ Create a new self-signed certificate**, for example after the server's name or IP address changes.
+- **Plain http://:** browsers that open a plain `http://` address are redirected to `https://` on the same port.
+  - Cameras and scripts that post events over plain HTTP keep working, for example `/axis/event`, license plate events and the JSON API.
+  - Both the redirect and HTTPS can be switched off.
+- Links in notification emails use `https://` when HTTPS is on.
+- Uses rustls, a pure-Rust TLS library, with TLS 1.2 and 1.3.
+  - IrisRS's first external crates: rustls, rcgen (self-signed certificates), rustls-pemfile and p12-keystore.
+  - The setup program is still a single download with nothing else to install.
+
 ## 0.0.53
 
 ### Setup program fixes

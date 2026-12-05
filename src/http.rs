@@ -14,6 +14,8 @@ pub struct Request {
     pub headers: HashMap<String, String>,
     pub body: Vec<u8>,
     pub peer: String,
+    /// arrived over HTTPS
+    pub tls: bool,
 }
 impl Request {
     pub fn q(&self, k: &str) -> Option<&str> { self.query.get(k).map(|s| s.as_str()) }
@@ -28,7 +30,7 @@ impl Request {
     }
 }
 
-pub type Streamer = Box<dyn FnOnce(&mut TcpStream) + Send>;
+pub type Streamer = Box<dyn FnOnce(&mut dyn Write) + Send>;
 pub enum Body { Bytes(Vec<u8>), Stream(Streamer) }
 pub struct Response { pub status: u16, pub ctype: String, pub headers: Vec<(String, String)>, pub body: Body }
 impl Response {
@@ -41,11 +43,42 @@ impl Response {
 
 fn reason(c: u16) -> &'static str { match c { 200 => "OK", 206 => "Partial Content", 302 => "Found", 400 => "Bad Request", 401 => "Unauthorized", 403 => "Forbidden", 404 => "Not Found", _ => "Error" } }
 
+/// A browser connection: plain TCP or TLS (HTTPS).
+enum Conn { Plain(TcpStream), Tls(Box<rustls::StreamOwned<rustls::ServerConnection, TcpStream>>) }
+impl Read for Conn { fn read(&mut self, b: &mut [u8]) -> std::io::Result<usize> { match self { Conn::Plain(s) => s.read(b), Conn::Tls(s) => s.read(b) } } }
+impl Write for Conn {
+    fn write(&mut self, b: &[u8]) -> std::io::Result<usize> { match self { Conn::Plain(s) => s.write(b), Conn::Tls(s) => s.write(b) } }
+    fn flush(&mut self) -> std::io::Result<()> { match self { Conn::Plain(s) => s.flush(), Conn::Tls(s) => s.flush() } }
+}
+impl Conn {
+    fn tcp(&self) -> &TcpStream { match self { Conn::Plain(s) => s, Conn::Tls(s) => &s.sock } }
+    fn is_tls(&self) -> bool { matches!(self, Conn::Tls(_)) }
+}
+
+/// HTTPS settings for `serve`: when `https()` returns Some, the port speaks TLS; plain-HTTP
+/// browser requests on the same port are redirected to https://, other plain requests (cameras
+/// posting events, scripts) are still answered.
+pub static HTTPS: std::sync::OnceLock<Box<dyn Fn() -> Option<Arc<rustls::ServerConfig>> + Send + Sync>> = std::sync::OnceLock::new();
+/// Redirect plain-HTTP browser requests to HTTPS (when HTTPS is on).
+pub static HTTP_REDIRECT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+
 pub fn serve(addr: &str, handler: Arc<dyn Fn(Request) -> Response + Send + Sync>) -> std::io::Result<()> {
     let l = TcpListener::bind(addr)?;
     for s in l.incoming().flatten() {
         let h = handler.clone();
-        std::thread::spawn(move || { let _ = handle(s, h); });
+        std::thread::spawn(move || {
+            let _ = s.set_read_timeout(Some(Duration::from_secs(30)));
+            let tls = HTTPS.get().and_then(|f| f());
+            // a TLS connection starts with a handshake record (0x16); anything else is plain HTTP
+            let mut first = [0u8; 1];
+            let is_tls = matches!(s.peek(&mut first), Ok(1) if first[0] == 0x16);
+            let conn = match (tls, is_tls) {
+                (Some(cfg), true) => match rustls::ServerConnection::new(cfg) { Ok(c) => Conn::Tls(Box::new(rustls::StreamOwned::new(c, s))), Err(_) => return },
+                (None, true) => return, // HTTPS turned off: nothing to talk TLS with
+                (tls, false) => { let _ = tls; Conn::Plain(s) }
+            };
+            let _ = handle(conn, h);
+        });
     }
     Ok(())
 }
@@ -57,10 +90,11 @@ fn parse_query(q: &str, m: &mut HashMap<String, String>) {
     }
 }
 
-fn handle(mut s: TcpStream, h: Arc<dyn Fn(Request) -> Response + Send + Sync>) -> std::io::Result<()> {
-    s.set_read_timeout(Some(Duration::from_secs(30)))?;
-    let peer = s.peer_addr().map(|a| a.to_string()).unwrap_or_default();
-    let mut r = BufReader::new(s.try_clone()?);
+fn handle(s: Conn, h: Arc<dyn Fn(Request) -> Response + Send + Sync>) -> std::io::Result<()> {
+    let peer = s.tcp().peer_addr().map(|a| a.to_string()).unwrap_or_default();
+    let https_on = HTTPS.get().and_then(|f| f()).is_some() && HTTP_REDIRECT.load(std::sync::atomic::Ordering::Relaxed);
+    let tls = s.is_tls();
+    let mut r = BufReader::new(s);
     loop {
         let mut line = String::new();
         if r.read_line(&mut line)? == 0 { return Ok(()) }
@@ -89,17 +123,26 @@ fn handle(mut s: TcpStream, h: Arc<dyn Fn(Request) -> Response + Send + Sync>) -
         let mut query = HashMap::new(); parse_query(qs, &mut query);
         if headers.get("content-type").map(|c| c.starts_with("application/x-www-form-urlencoded")).unwrap_or(false) { parse_query(&String::from_utf8_lossy(&body), &mut query); }
         let keep = headers.get("connection").map(|c| !c.eq_ignore_ascii_case("close")).unwrap_or(true);
-        let req = Request { method, path: util::url_decode(path), query, headers, body, peer: peer.clone() };
+        // plain HTTP while HTTPS is on: send browsers (pages) to https://, answer everything else
+        let browser = headers.get("accept").map(|a| a.contains("text/html")).unwrap_or(false) && (method == "GET" || method == "HEAD");
+        if https_on && !tls && browser {
+            let host = headers.get("host").cloned().unwrap_or_default();
+            let loc = format!("https://{host}{target}");
+            let msg = format!("HTTP/1.1 301 Moved Permanently\r\nLocation: {loc}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+            let s = r.get_mut(); s.write_all(msg.as_bytes())?; s.flush()?; return Ok(())
+        }
+        let req = Request { method, path: util::url_decode(path), query, headers, body, peer: peer.clone(), tls };
         let resp = h(req);
         let mut head = format!("HTTP/1.1 {} {}\r\nContent-Type: {}\r\nAccess-Control-Allow-Origin: *\r\nCache-Control: no-cache\r\n", resp.status, reason(resp.status), resp.ctype);
         for (k, v) in &resp.headers { head += &format!("{k}: {v}\r\n"); }
         match resp.body {
             Body::Bytes(b) => {
                 head += &format!("Content-Length: {}\r\n{}\r\n", b.len(), if keep { "" } else { "Connection: close\r\n" });
+                let s = r.get_mut();
                 s.write_all(head.as_bytes())?; s.write_all(&b)?; s.flush()?;
-                if !keep { return Ok(()) }
+                if !keep { if let Conn::Tls(t) = s { t.conn.send_close_notify(); let _ = t.flush(); } return Ok(()) }
             }
-            Body::Stream(f) => { head += "Connection: close\r\n\r\n"; s.write_all(head.as_bytes())?; s.set_read_timeout(None)?; f(&mut s); return Ok(()) }
+            Body::Stream(f) => { head += "Connection: close\r\n\r\n"; let s = r.get_mut(); s.write_all(head.as_bytes())?; s.tcp().set_read_timeout(None)?; f(s); let _ = s.flush(); return Ok(()) }
         }
     }
 }

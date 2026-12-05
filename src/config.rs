@@ -11,7 +11,7 @@ pub const DEFAULT: &str = r#"{
   "curl": "curl",
   "ffmpeg_auto_download": true,
   "recording": { "chunk_minutes": 15, "folder_layout": "camera/date", "mode": "continuous", "cleanup_days": 30, "pre_event_s": 4, "post_event_s": 0, "audio": true, "manual_minutes": 5, "redundant": true },
-  "web": { "bind": "0.0.0.0", "port": 8081, "lan_no_auth": false, "realm": "IrisRS", "public_url": "" },
+  "web": { "bind": "0.0.0.0", "port": 8081, "lan_no_auth": false, "realm": "IrisRS", "public_url": "", "https": true, "http_redirect": true },
   "users": [ { "name": "admin", "password": "admin", "admin": true, "lan_only": false, "cameras": "*" } ],
   "storage": {
     "new":     { "path": "", "max_gb": 0,  "max_age_days": 0,  "on_full": "move:stored" },
