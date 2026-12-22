@@ -1,71 +1,110 @@
-# IrisRS 0.0.15
+# IrisRS
 
-A video surveillance camera system and network video recorder (NVR) written in Rust, modelled on
-Blue Iris 6. It provides motion detection, recording, AI object recognition,
-**license plate recognition with a sighting log (plate · time · camera · make · model · color)**,
-**natural-language search**, alerts and automation, PTZ, and a web UI with a JSON API.
+IrisRS is a security camera recorder (NVR) for Windows that you use from your web browser. It records
+your IP cameras, detects motion, people and vehicles, **reads license plates** (plate, time, camera,
+make, model and color), lets you **search in plain English** ("red truck yesterday"), and plays back
+any moment on a timeline. It works with ONVIF cameras and most brands (Axis, Hikvision, Dahua/Amcrest,
+Reolink, Uniview, Hanwha, Tapo and more).
 
-It has no Rust crate dependencies: only the standard library, plus `ffmpeg` and `curl`
-at runtime.
+![Live view](docs/live.png)
 
-## Quick start (Windows)
-1. Install Rust from https://rustup.rs (only needed on the PC where you **build** it).
-2. Extract `irisrs.zip` to a folder, for example `C:\irisrs\`, then in that folder run `cargo build --release`.
-3. Run `target\release\irisrs.exe`. On first start it creates `irisrs.json` (settings) and `data\` (recordings).
-   If ffmpeg isn't found, it downloads a portable copy into the IrisRS folder once, using the curl and tar
-   tools that come with Windows 10/11. Nothing is installed system-wide.
-4. Open http://localhost:8081 and log in as `admin` / `admin`. Change the password in Settings.
+## Install (Windows 10, 11 or Windows Server)
 
-### Running on other computers (portable)
-`irisrs.exe` is built with the C runtime included, so it needs no Visual C++ redistributable and no installer.
-Run `make-portable.cmd` to create a `portable\` folder containing `irisrs.exe` and `ffmpeg.exe` (plus
-your `irisrs.json` if you have one). Copy that folder to any Windows 10/11 PC or USB stick and run `irisrs.exe`.
-Rust is only needed on the PC that builds it.
+1. **Download** the installer: **[IrisRS-Setup.exe](https://github.com/meowserkat/claude-projects/releases/download/irisrs-latest/IrisRS-Setup.exe)**
+   (this link always gives the newest version).
+2. **Double-click** `IrisRS-Setup.exe` and click through it.
+   If Windows shows "Windows protected your PC", click **More info → Run anyway** (the installer is not code-signed).
+3. **Open** <https://localhost:8081/> in your browser. Your browser warns about the certificate the
+   first time: click **Advanced → Continue**. Log in as **admin** with password **admin**.
+4. **Change the admin password** in System settings → Users. A red bar reminds you until you do.
 
-ffmpeg is used for camera streams and video files (RTSP, H.264/H.265, MP4). IrisRS looks for it in
-this order: the `ffmpeg` path in settings, next to `irisrs.exe`, a `bin\` sub-folder, the IrisRS
-folder, then the system PATH. `irisrs --install-ffmpeg` downloads it manually.
+That's it. IrisRS runs in the background as a Windows service, starts automatically with Windows
+(even when nobody is logged in), and restarts itself if it ever stops. ffmpeg and everything else it
+needs are included; there is nothing else to install.
 
-### Only one copy at a time
-IrisRS refuses to start a second copy (from any folder) and tells you the running one's address.
-The lock is released automatically if IrisRS exits or crashes.
+From another computer, open `https://<this computer's name or IP address>:8081/`.
 
-## Running as a Windows service (start with Windows)
+## Add your cameras
 
-1. Build IrisRS (`build.cmd`) and close any IrisRS window that is running.
-2. Double-click **`install-service.cmd`** in the IrisRS folder and allow the administrator prompt. It installs the service and starts it.
-   - The service is listed as **"IrisRS NVR"** in `services.msc`.
-   - It starts automatically with Windows, shortly after boot, before anyone logs in.
-   - It keeps running after you log off.
-   - Windows restarts it if it stops unexpectedly: after 10 s, then 10 s, then 60 s.
-   - A Windows Firewall rule lets other computers reach the web interface.
-3. Open the web interface as usual: `http://<server>:8081/`. System settings → General → Windows service shows whether it is running as a service.
+1. Go to **Configuration → Cameras** and click **Search network for cameras**.
+2. Type your cameras' username and password once, then click **＋ Add** next to each camera
+   (or **Add all new cameras**).
+3. A camera that doesn't show up: click **＋ Add camera**, type its IP address, username and password, and click **Add**.
 
-- **Updating:** run `build.cmd` from an administrator command prompt. It stops the service, builds, and starts the new version.
-- **Removing:** run **`uninstall-service.cmd`**. Settings and recordings are kept.
-- **Command line** (administrator): `irisrs.exe --install-service [irisrs.json]`, `--uninstall-service`, `--start-service`, `--stop-service`, `--service-status`.
-- **Account:** the service runs as the Local System account.
-  - Storage on another computer must use a network path such as `\\nas\cctv`. Mapped drive letters like `Z:` do not exist for services.
-  - The NAS share must allow the server's computer account, or change the service's "Log on" account in `services.msc`.
+IrisRS works out the camera's video streams, names it, tests it and starts recording.
+Each camera's settings (recording, motion zones, AI and plates, privacy masks, PTZ) are under
+**Configuration → Camera settings**.
 
-## Updating to a new version
-Your settings (`irisrs.json`) and recordings/database (`data\`) are never included in the release
-zip, so updating cannot overwrite them.
+## Upgrade
 
-1. **Stop IrisRS** (close its window or press Ctrl+C). Windows locks a running `.exe`, so the build
-   fails with "Access is denied" if it's still running.
-2. Extract the new **`irisrs.zip`** (always the same name) into your IrisRS folder, for example
-   `C:\irisrs\`, and choose **Replace the files in the destination**. In File Explorer: right-click
-   `irisrs.zip` → *Extract All…* → set the folder to `C:\irisrs` → *Extract* → *Replace*. The files sit
-   at the top level of the zip, so they land directly in `C:\irisrs\`. PowerShell alternative:
-   `Expand-Archive .\irisrs.zip -DestinationPath C:\irisrs -Force`
-3. `cargo build --release`
-4. Run it as before: `target\release\irisrs.exe`
+Download the newest [IrisRS-Setup.exe](https://github.com/meowserkat/claude-projects/releases/download/irisrs-latest/IrisRS-Setup.exe)
+and run it over the old version. Your settings, cameras, users and recordings are kept.
+Every version and its release notes are on the [Releases page](https://github.com/meowserkat/claude-projects/releases?q=irisrs).
 
-On first start, the new version upgrades `irisrs.json` automatically. It adds any new settings
-with their default values, keeps all of your values, and saves a backup of the old file as
-`irisrs.json.v<old version>.bak`. The console lists what was added. If `irisrs.json` is ever not
-valid JSON, IrisRS saves a copy and stops instead of replacing it.
+## Uninstall
+
+**Settings → Apps → IrisRS NVR → Uninstall** (or Start menu → IrisRS → Uninstall IrisRS).
+It asks whether to keep your settings. Recordings are never deleted.
+
+## Where things are
+
+| What | Where |
+| --- | --- |
+| Program | `C:\Program Files\IrisRS` |
+| Settings, users, database | `C:\ProgramData\IrisRS` (readable only by administrators) |
+| Recordings | `C:\irisrs_recordings` by default. Change it in System settings → Storage. |
+| Web interface | `https://localhost:8081/` (port and HTTPS in System settings → General) |
+
+To store recordings on a NAS, use a network path such as `\\nas\cctv`, not a mapped drive letter like `Z:`
+(Windows services can't see mapped drives). The NAS share must allow the server's computer account.
+
+## Portable version (no installer)
+
+Download [IrisRS-Portable.zip](https://github.com/meowserkat/claude-projects/releases/download/irisrs-latest/IrisRS-Portable.zip),
+extract it to any folder (or a USB stick), and double-click `irisrs.exe`, then open <https://localhost:8081/>.
+Settings are kept next to it; recordings go to `C:\irisrs_recordings` unless you choose another folder.
+It runs only while its window is open. Only one copy of IrisRS runs at a time.
+
+## Getting help
+
+- **Log** page in the web interface: shows camera connection errors in plain words (wrong password, wrong address, no stream).
+- **A camera stays offline**: check its address and login with the **Test** button on the Cameras page.
+- **Can't open the web page from another computer**: the installer adds a Windows Firewall rule for port 8081.
+  Check that any other firewall allows it too.
+- **Forgot the admin password**: stop the service (`services.msc` → IrisRS NVR → Stop), open
+  `C:\ProgramData\IrisRS\irisrs.json` in Notepad as administrator, set the admin user's `"password"`, save, and start the service again.
+
+## Security notes
+
+- Change the default **admin / admin** login straight away, and give other people their own users
+  (users can be limited to some cameras, made view-only, or allowed only from your local network).
+- Ten wrong passwords from one address block that address for 10 minutes.
+- The web interface uses HTTPS. To get rid of the browser warning, upload a certificate for the server's name
+  in System settings → General → HTTPS.
+- Don't forward port 8081 from your router to the internet. For remote viewing, use a VPN
+  (for example WireGuard or Tailscale).
+
+## Build from source (developers)
+
+You only need this to change the code. Install [Rust](https://rustup.rs), then:
+
+```
+cd irisrs
+cargo build --release
+target\release\irisrs.exe
+```
+
+ffmpeg must be next to `irisrs.exe`, on the PATH, or downloaded with `irisrs --install-ffmpeg`.
+Every push to the `add-irisrs` or `main` branch builds, tests and publishes the installer automatically
+(`.github/workflows/irisrs-windows.yml`).
+
+Command line (administrator): `irisrs.exe --install-service [irisrs.json]`, `--uninstall-service`,
+`--start-service`, `--stop-service`, `--service-status`, `--export-config file.json`,
+`--import-config file.json [--merge]`, `--version`.
+
+---
+
+# Reference
 
 ## Backing up, moving or copying settings
 - **Settings → Export configuration** downloads everything (cameras, users, AI, alarms, layouts…)

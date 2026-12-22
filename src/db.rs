@@ -13,56 +13,76 @@ pub struct Table {
     pub rows: Mutex<Vec<Json>>,
     next_id: Mutex<i64>,
     max_rows: usize,
+    /// lines in the file that are superseded updates or deletions (compacted when this grows)
+    stale: std::sync::atomic::AtomicUsize,
+}
+
+/// Rows are kept in id order, so a row is found by binary search instead of a full scan.
+fn find(rows: &[Json], id: i64) -> Option<usize> {
+    match rows.binary_search_by_key(&id, |r| r.get("id").i(-1)) { Ok(i) => Some(i), Err(_) => rows.iter().position(|r| r.get("id").i(-1) == id) }
 }
 
 impl Table {
     pub fn open(dir: &PathBuf, name: &str, max_rows: usize) -> Table {
         let path = dir.join(format!("{name}.jsonl"));
-        let mut rows = vec![];
+        // id -> latest version of the row; later lines (updates, deletions) replace earlier ones.
+        // (a map keeps loading fast: scanning the list for every line took minutes on big tables)
+        let mut by_id: std::collections::HashMap<i64, Json> = std::collections::HashMap::new();
+        let mut lines = 0usize;
         if let Ok(f) = fs::File::open(&path) {
             for line in BufReader::new(f).lines().map_while(Result::ok) {
                 if let Ok(v) = Json::parse(&line) {
-                    // tombstones / updates: later record with same id replaces earlier
+                    lines += 1;
                     let id = v.get("id").i(-1);
-                    if v.get("_deleted").b(false) { rows.retain(|r: &Json| r.get("id").i(-2) != id); continue; }
-                    if let Some(p) = rows.iter().position(|r: &Json| r.get("id").i(-2) == id) { rows[p] = v } else { rows.push(v) }
+                    if v.get("_deleted").b(false) { by_id.remove(&id); } else { by_id.insert(id, v); }
                 }
             }
         }
+        let mut rows: Vec<Json> = by_id.into_values().collect();
+        rows.sort_by_key(|r| r.get("id").i(-1));
+        if rows.len() > max_rows { let n = rows.len() - max_rows; rows.drain(0..n); }
         let next = rows.iter().map(|r| r.get("id").i(0)).max().unwrap_or(0) + 1;
-        let t = Table { path, rows: Mutex::new(rows), next_id: Mutex::new(next), max_rows };
-        t.compact();
+        let rewrite = lines != rows.len();
+        let t = Table { path, rows: Mutex::new(rows), next_id: Mutex::new(next), max_rows, stale: std::sync::atomic::AtomicUsize::new(0) };
+        if rewrite { t.compact(); }
         t
     }
     fn append(&self, v: &Json) {
         if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(&self.path) { let _ = writeln!(f, "{}", v.dump()); }
     }
+    /// One more superseded line in the file; rewrite the file once they outnumber the live rows.
+    fn bump_stale(&self, live: usize) {
+        let n = self.stale.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+        if n > live.max(10_000) { self.compact(); }
+    }
     pub fn insert(&self, mut v: Json) -> i64 {
+        let mut rows = self.rows.lock().unwrap();
+        // the id is taken while holding the rows lock so rows stay in id order
         let id = { let mut n = self.next_id.lock().unwrap(); let id = *n; *n += 1; id };
         v.set("id", id);
         if v.get("time").is_null() { v.set("time", util::now()); }
         self.append(&v);
-        let mut rows = self.rows.lock().unwrap();
         rows.push(v);
         if rows.len() > self.max_rows + self.max_rows / 4 { let n = rows.len() - self.max_rows; rows.drain(0..n); drop(rows); self.compact(); }
         id
     }
     pub fn update(&self, id: i64, f: impl FnOnce(&mut Json)) -> Option<Json> {
         let mut rows = self.rows.lock().unwrap();
-        let r = rows.iter_mut().find(|r| r.get("id").i(-1) == id)?;
-        f(r);
-        let c = r.clone(); drop(rows);
+        let i = find(&rows, id)?;
+        f(&mut rows[i]);
+        let c = rows[i].clone(); let live = rows.len(); drop(rows);
         self.append(&c);
+        self.bump_stale(live);
         Some(c)
     }
     pub fn delete(&self, id: i64) -> bool {
         let mut rows = self.rows.lock().unwrap();
-        let before = rows.len(); rows.retain(|r| r.get("id").i(-1) != id);
-        let hit = rows.len() != before; drop(rows);
-        if hit { self.append(&Json::obj().with("id", id).with("_deleted", true)); }
+        let hit = match find(&rows, id) { Some(i) => { rows.remove(i); true } None => false };
+        let live = rows.len(); drop(rows);
+        if hit { self.append(&Json::obj().with("id", id).with("_deleted", true)); self.bump_stale(live); }
         hit
     }
-    pub fn get(&self, id: i64) -> Option<Json> { self.rows.lock().unwrap().iter().find(|r| r.get("id").i(-1) == id).cloned() }
+    pub fn get(&self, id: i64) -> Option<Json> { let rows = self.rows.lock().unwrap(); find(&rows, id).map(|i| rows[i].clone()) }
     pub fn query(&self, pred: impl Fn(&Json) -> bool, limit: usize) -> Vec<Json> {
         self.rows.lock().unwrap().iter().rev().filter(|r| pred(r)).take(limit).cloned().collect()
     }
@@ -72,7 +92,12 @@ impl Table {
     pub fn compact(&self) {
         let rows = self.rows.lock().unwrap();
         let tmp = self.path.with_extension("tmp");
-        if let Ok(mut f) = fs::File::create(&tmp) { for r in rows.iter() { let _ = writeln!(f, "{}", r.dump()); } let _ = fs::rename(&tmp, &self.path); }
+        let ok = fs::File::create(&tmp).and_then(|f| {
+            let mut w = std::io::BufWriter::new(f);
+            for r in rows.iter() { writeln!(w, "{}", r.dump())?; }
+            w.into_inner().map_err(|e| e.into_error())?.sync_all()
+        }).is_ok();
+        if ok && fs::rename(&tmp, &self.path).is_ok() { self.stale.store(0, std::sync::atomic::Ordering::Relaxed); }
     }
 }
 
@@ -128,4 +153,32 @@ pub fn log(db: &Db, level: i64, source: &str, msg: &str) {
     let masked = util::mask_creds(msg); let msg = masked.as_str();
     eprintln!("{}", util::console_line(level, source, msg));
     db.log.insert(Json::obj().with("level", level).with("obj", source).with("msg", msg));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn reload_keeps_latest_versions_and_order() {
+        let dir = std::env::temp_dir().join(format!("irisrs_dbtest_{}", util::rand_hex(6)));
+        let _ = fs::create_dir_all(&dir);
+        {
+            let t = Table::open(&dir, "t", 100);
+            for i in 0..5 { t.insert(Json::obj().with("n", i)); }
+            t.update(2, |r| { r.set("n", 20); });
+            t.delete(4);
+            assert_eq!(t.get(2).unwrap().get("n").i(0), 20);
+            assert!(t.get(4).is_none());
+        }
+        let t = Table::open(&dir, "t", 100);
+        assert_eq!(t.len(), 4);
+        assert_eq!(t.get(2).unwrap().get("n").i(0), 20);
+        assert!(t.get(4).is_none());
+        assert_eq!(t.insert(Json::obj()), 6);
+        let ids: Vec<i64> = t.all().iter().map(|r| r.get("id").i(0)).collect();
+        assert_eq!(ids, vec![1, 2, 3, 5, 6]);
+        // the file was compacted on load: one line per live row (+1 for the insert after)
+        assert_eq!(fs::read_to_string(dir.join("t.jsonl")).unwrap().lines().count(), 5);
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

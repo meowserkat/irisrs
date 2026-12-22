@@ -102,7 +102,7 @@ fn run(args: Vec<String>) {
     let app = Arc::new(App {
         client: http::Client { curl: cfg.get("curl").s("curl") },
         db: db::Db::open(data.join("db")),
-        cfg: RwLock::new(cfg), cfg_path, data,
+        cfg: crate::state::CfgCell::new(cfg), cfg_path, data,
         cams: RwLock::new(Default::default()), sessions: Mutex::new(Default::default()),
         started: util::now(), hold_profile: 0.into(),
     });

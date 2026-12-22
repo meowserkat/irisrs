@@ -96,7 +96,7 @@ pub fn run_action(app: &Arc<App>, a: &Json, c: &Ctx) -> Result<(), String> {
         }
         "sound" => { let p = x("file"); let player = a.get("player").s(if cfg!(windows) { "powershell" } else { "aplay" });
             let mut cmd = Command::new(&player);
-            if player == "powershell" { cmd.args(["-c", &format!("(New-Object Media.SoundPlayer '{p}').PlaySync()")]); } else { cmd.arg(&p); }
+            if player == "powershell" { cmd.args(["-NoProfile", "-c", &format!("(New-Object Media.SoundPlayer '{}').PlaySync()", p.replace('\'', "''"))]); } else { cmd.arg(&p); }
             cmd.spawn().map_err(|e| e.to_string())?; }
         "file" => { use std::io::Write; let p = x("path"); if let Some(d) = std::path::Path::new(&p).parent() { let _ = std::fs::create_dir_all(d); }
             let mut f = std::fs::OpenOptions::new().create(true).append(true).open(&p).map_err(|e| e.to_string())?; f.write_all(x("text").as_bytes()).map_err(|e| e.to_string())?; }

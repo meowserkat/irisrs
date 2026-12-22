@@ -62,6 +62,7 @@ td img{height:54px;border-radius:4px;cursor:pointer}.tag{padding:1px 7px;border-
 <header><b>IrisRS</b><nav id="nav"></nav><span class="sp"></span>
 <button id="shield" onclick="toggleShield()">Shield</button><select id="profile" onchange="setProfile(this.value)"></select>
 <span id="alarmbadge" onclick="go('alarms')"></span><span id="stat" class="mut"></span></header>
+<div id="pwwarn" style="display:none;background:#7a1f1f;color:#fff;padding:8px 14px;font-size:14px">⚠ The <b>admin</b> account still has the default password <b>admin</b>. Anyone on your network could log in and watch or change your cameras. <a href="#" style="color:#fff;text-decoration:underline" onclick="go('settings');return false">Change it in System settings → Users</a>.</div>
 <main id="main"></main></div>
 <div id="modal" onclick="this.style.display='none';this.innerHTML=''"></div>
 <script>
@@ -69,13 +70,14 @@ let S=localStorage.getItem('sess')||'',view='live',status={},timer=null;
 const $=s=>document.querySelector(s), esc=s=>String(s??'').replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
 const ft=t=>t?new Date(t*1000).toLocaleString():'';
 async function J(o){const r=await fetch('/json',{method:'POST',body:JSON.stringify({...o,session:S})});const j=await r.json();if(j.result=='fail'&&j.data&&j.data.reason=='authentication required'){showLogin();throw 'auth'}return j}
+function setSessCookie(){document.cookie='session='+S+';path=/;SameSite=Strict'+(location.protocol=='https:'?';Secure':'')}
 function q(u){return u+(u.includes('?')?'&':'?')+'session='+S}
 async function login(){const j=await (await fetch('/json',{method:'POST',body:JSON.stringify({cmd:'login',user:$('#lu').value,pw:$('#lp').value})})).json();
- if(j.result=='success'){S=j.session;localStorage.setItem('sess',S);document.cookie='session='+S;start()}else $('#lerr').textContent='Login failed'}
+ if(j.result=='success'){S=j.session;localStorage.setItem('sess',S);setSessCookie();start()}else $('#lerr').textContent='Login failed'}
 function showLogin(){$('#app').style.display='none';$('#login').style.display='flex'}
 const views={live:'Live',camsettings:'Camera settings',cameras:'Cameras',alarms:'Alarms',map:'Map',alerts:'Alerts',recordings:'Recordings',clips:'Clips',plates:'Plates',known:'Plate lists',settings:'System settings',search:'Search',bookmarks:'Bookmarks',cases:'Cases',health:'Health',audit:'Audit',log:'Log',settings:'Settings'};
-function start(){const wc=new URLSearchParams(location.search).get('cam');if(wc){document.cookie='session='+S;return watchView(wc)}
- setTimeout(()=>{const h=location.hash.slice(1);if(h&&R[h])go(h)},50);$('#login').style.display='none';$('#app').style.display='block';document.cookie='session='+S;
+function start(){const wc=new URLSearchParams(location.search).get('cam');if(wc){setSessCookie();return watchView(wc)}
+ setTimeout(()=>{const h=location.hash.slice(1);if(h&&R[h])go(h)},50);$('#login').style.display='none';$('#app').style.display='block';setSessCookie();
  buildNav();go(view);poll();setInterval(poll,3000)}
 // show script errors on screen (so a broken control can be reported precisely)
 function uiErr(m){let d=document.getElementById('uierr');if(!d){d=document.createElement('div');d.id='uierr';d.style.cssText='position:fixed;left:8px;bottom:8px;z-index:99;background:#5a1d1d;color:#fff;padding:6px 10px;border-radius:6px;font:12px monospace;max-width:70vw;cursor:pointer';d.title='click to hide';d.onclick=()=>d.remove();document.body.appendChild(d)}d.textContent='⚠ IrisRS page error: '+m}
@@ -87,7 +89,7 @@ setInterval(()=>{const now=Date.now();document.querySelectorAll('.tvid img').for
 document.addEventListener('visibilitychange',()=>{document.querySelectorAll('.tvid img').forEach(im=>{if(document.hidden){if(im.src.includes('/mjpg/')){im.dataset.paused=im.src;im.removeAttribute('src')}}else if(im.dataset.paused){im.dataset.t=Date.now();im.src=im.dataset.paused.replace(/([?&])r=\d+/,'$1').replace(/[?&]$/,'')+(im.dataset.paused.includes('?')?'&':'?')+'r='+Date.now();delete im.dataset.paused}})});
 async function poll(){if(pollBusy||document.hidden)return;pollBusy=true;setTimeout(()=>pollBusy=false,15000);try{const s=(await J({cmd:'status'})).data;status=s;$('#shield').style.background=s.signal=='1'?'var(--grn)':'var(--red)';
  $('#profile').innerHTML=(s.profile_names||[]).map((n,i)=>`<option value="${i}" ${i==s.profile?'selected':''}>${i}: ${esc(n)}</option>`).join('');
- $('#stat').textContent=`v${s.version} · up ${Math.floor(s.uptime/3600)}h${Math.floor(s.uptime%3600/60)}m · load ${s.load}`;if(view=='live'){liveStatus();liveStreamInd()}notifyTick().catch(()=>{});const al=(await J({cmd:'alarmlist',state:'active',limit:100})).data;const ab=$('#alarmbadge');ab.style.display=al.length?'inline':'none';ab.textContent='🔔 '+al.length+' alarm'+(al.length>1?'s':'')}catch(e){}pollBusy=false}
+ $('#pwwarn').style.display=s.default_password?'block':'none';$('#stat').textContent=`v${s.version} · up ${Math.floor(s.uptime/3600)}h${Math.floor(s.uptime%3600/60)}m · load ${s.load}`;if(view=='live'){liveStatus();liveStreamInd()}notifyTick().catch(()=>{});const al=(await J({cmd:'alarmlist',state:'active',limit:100})).data;const ab=$('#alarmbadge');ab.style.display=al.length?'inline':'none';ab.textContent='🔔 '+al.length+' alarm'+(al.length>1?'s':'')}catch(e){}pollBusy=false}
 function toggleShield(){J({cmd:'status',signal:status.signal=='1'?0:1}).then(poll)}
 function setProfile(p){J({cmd:'status',profile:+p,hold:true}).then(poll)}
 function go(v){view=v;$('#main').className='';document.querySelectorAll('#nav [data-v]').forEach(b=>b.classList.toggle('on',b.dataset.v==v));document.querySelectorAll('#nav .mbtn[data-g]').forEach(b=>b.classList.toggle('on',(MENUS.find(m=>m[0]==b.dataset.g)||[,[]])[1].includes(v)));const mt=document.querySelector('#nav .mbtn.on');document.title='IrisRS — '+(views[v]||v);clearInterval(timer);(R[v])()}

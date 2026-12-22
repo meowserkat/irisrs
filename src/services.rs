@@ -152,6 +152,18 @@ pub fn disk_guard(app: &App) {
 }
 
 pub fn folder_usage(app: &App) -> Json {
+    // counting every recording file takes a while on a full disk and the status bar asks every
+    // few seconds: re-count at most every 60 s (storage settings changes re-count right away)
+    static CACHE: std::sync::Mutex<Option<(std::time::Instant, String, Json)>> = std::sync::Mutex::new(None);
+    let key = { let c = app.cfg(); format!("{}{}", c.get("storage").dump(), c.get("recordings_root").dump()) };
+    if let Some((t, k, v)) = &*CACHE.lock().unwrap() { if *k == key && t.elapsed().as_secs() < 60 { return v.clone() } }
+    let o = folder_usage_now(app);
+    *CACHE.lock().unwrap() = Some((std::time::Instant::now(), key, o.clone()));
+    o
+}
+
+/// Count files and bytes in every storage area now (no cache).
+pub fn folder_usage_now(app: &App) -> Json {
     let mut o = Json::obj();
     let st = app.cfg().get("storage").clone();
     for name in st.keys() {

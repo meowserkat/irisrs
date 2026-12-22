@@ -2,7 +2,9 @@
 //! image, with zone masks (A–H), sensitivity, minimum object size and make-time.
 use crate::json::Json;
 
-pub struct Zone { pub name: String, pub mask: Vec<bool> }
+pub struct Zone { pub name: String, pub mask: Vec<bool>, /** 4×4 blocks that touch this zone */ blocks: Vec<usize> }
+
+const BS: usize = 4;
 
 pub struct MotionDetector {
     w: usize, h: usize,
@@ -15,6 +17,8 @@ pub struct MotionDetector {
     pub last_level: f32,
     pub last_bbox: Option<(f32, f32, f32, f32)>,
     pub last_zones: String,
+    /// changed pixels per 4×4 block of the latest frame (reused between frames)
+    block_counts: Vec<u16>,
 }
 
 #[allow(dead_code)]
@@ -31,15 +35,20 @@ impl MotionDetector {
                 let (x1, y1) = (((a[0].f(0.0) + a[2].f(1.0)) * w as f64).min(w as f64) as usize, ((a[1].f(0.0) + a[3].f(1.0)) * h as f64).min(h as f64) as usize);
                 for y in y0..y1 { for x in x0..x1 { mask[y * w + x] = true } }
             }
-            zones.push(Zone { name: z.get("name").s("A"), mask });
+            zones.push(Zone { name: z.get("name").s("A"), mask, blocks: vec![] });
         }
-        if zones.is_empty() { zones.push(Zone { name: "A".into(), mask: vec![true; w * h] }) }
+        if zones.is_empty() { zones.push(Zone { name: "A".into(), mask: vec![true; w * h], blocks: vec![] }) }
+        // which blocks each zone covers is worked out once here, not for every frame
+        let (bw, bh) = (w / BS, h / BS);
+        for z in zones.iter_mut() {
+            z.blocks = (0..bw * bh).filter(|&b| { let (bx, by) = (b % bw, b / bw); (by * BS..(by + 1) * BS).any(|y| (bx * BS..(bx + 1) * BS).any(|x| z.mask[y * w + x])) }).collect();
+        }
         MotionDetector {
             w, h, bg: vec![], zones,
             sensitivity: cfg.get("sensitivity").f(60.0) as f32,
             min_pct: cfg.get("min_object_pct").f(1.0) as f32,
             make_ms: cfg.get("make_ms").i(500),
-            motion_since: None, last_level: 0.0, last_bbox: None, last_zones: String::new(),
+            motion_since: None, last_level: 0.0, last_bbox: None, last_zones: String::new(), block_counts: vec![],
         }
     }
 
@@ -50,27 +59,25 @@ impl MotionDetector {
         if self.bg.len() != n { self.bg = frame[..n].iter().map(|&v| v as f32).collect(); }
         // pixel threshold derived from sensitivity: 100 -> 8 levels, 0 -> 80 levels
         let thr = 80.0 - 0.72 * self.sensitivity.clamp(0.0, 100.0);
-        let mut changed = vec![false; n];
+        let bs = BS; let (bw, bh) = (self.w / bs, self.h / bs);
+        self.block_counts.clear(); self.block_counts.resize(bw * bh, 0);
         for i in 0..n {
             let v = frame[i] as f32;
-            changed[i] = (v - self.bg[i]).abs() > thr;
+            let changed = (v - self.bg[i]).abs() > thr;
             // slow background adaptation (faster where there is no change)
-            let a = if changed[i] { 0.01 } else { 0.08 };
+            let a = if changed { 0.01 } else { 0.08 };
             self.bg[i] += a * (v - self.bg[i]);
+            if changed { let (x, y) = (i % self.w / bs, i / self.w / bs); if x < bw && y < bh { self.block_counts[y * bw + x] += 1; } }
         }
-        // 3x3 erosion-ish noise filter on 4x4 blocks: count block occupancy
-        let bs = 4; let (bw, bh) = (self.w / bs, self.h / bs);
+        // noise filter: a 4×4 block counts as moving when at least half of its pixels changed
         let mut best = 0.0f32; let mut zones = String::new();
         let (mut minx, mut miny, mut maxx, mut maxy) = (usize::MAX, usize::MAX, 0, 0);
         for z in &self.zones {
-            let mut blocks = 0; let mut total = 0;
-            for by in 0..bh { for bx in 0..bw {
-                let mut c = 0; let mut inzone = false;
-                for y in by * bs..(by + 1) * bs { for x in bx * bs..(bx + 1) * bs { let i = y * self.w + x; if z.mask[i] { inzone = true; if changed[i] { c += 1 } } } }
-                if !inzone { continue }
-                total += 1;
-                if c * 2 >= bs * bs { blocks += 1; minx = minx.min(bx); miny = miny.min(by); maxx = maxx.max(bx); maxy = maxy.max(by); }
-            }}
+            let mut blocks = 0;
+            for &b in &z.blocks {
+                if self.block_counts[b] as usize * 2 >= bs * bs { blocks += 1; let (bx, by) = (b % bw, b / bw); minx = minx.min(bx); miny = miny.min(by); maxx = maxx.max(bx); maxy = maxy.max(by); }
+            }
+            let total = z.blocks.len();
             let pct = if total > 0 { blocks as f32 * 100.0 / total as f32 } else { 0.0 };
             if pct >= self.min_pct { zones.push_str(&z.name) }
             best = best.max(pct);

@@ -255,8 +255,21 @@ pub fn import_hotlist(app: &App, csv: &str, default_list: &str) -> usize {
 // ---------------------------------------------------------------- federation
 /// Fetch camera list from federated IrisRS servers (Security Center Federation™ style).
 pub fn federated_cameras(app: &App) -> Vec<Json> {
+    // every open browser asks for the camera list every few seconds: ask the other servers at
+    // most every 10 s instead of making each request wait for them
+    static CACHE: std::sync::Mutex<Option<(std::time::Instant, String, Vec<Json>)>> = std::sync::Mutex::new(None);
+    let fed = app.cfg().get("federation").clone();
+    if fed.arr().is_empty() { return vec![] }
+    let key = fed.dump();
+    if let Some((t, k, v)) = &*CACHE.lock().unwrap() { if *k == key && t.elapsed().as_secs() < 10 { return v.clone() } }
+    let out = federated_cameras_now(app, &fed);
+    *CACHE.lock().unwrap() = Some((std::time::Instant::now(), key, out.clone()));
+    out
+}
+
+fn federated_cameras_now(app: &App, fed: &Json) -> Vec<Json> {
     let mut out = vec![];
-    for f in app.cfg().get("federation").arr() {
+    for f in fed.arr() {
         let (name, url) = (f.get("name").s("remote"), f.get("url").s(""));
         if url.is_empty() { continue }
         let u = format!("{}/json", url.trim_end_matches('/'));
@@ -277,7 +290,7 @@ pub fn federated_cameras(app: &App) -> Vec<Json> {
 }
 pub fn federated_image(app: &App, server: &str, cam: &str) -> Option<Vec<u8>> {
     let f = app.cfg().get("federation").arr().iter().find(|f| f.get("name").s("") == server)?.clone();
-    let u = format!("{}/image/{}", f.get("url").s("").trim_end_matches('/'), cam);
+    let u = format!("{}/image/{}", f.get("url").s("").trim_end_matches('/'), util::url_encode(cam));
     let mut r = crate::http::ClientReq::new("GET", &u);
     r.headers.push(("Authorization".into(), format!("Basic {}", util::b64(format!("{}:{}", f.get("user").s(""), f.get("pass").s("")).as_bytes())))); r.timeout_s = 5;
     match app.client.send(r) { Ok((200, b)) if b.len() > 100 => Some(b), _ => None }

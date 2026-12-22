@@ -130,6 +130,8 @@ pub fn mask_creds(s: &str) -> String {
 }
 /// Seconds since a file was last modified (None if missing).
 pub fn file_age(p: &std::path::Path) -> Option<f64> { std::fs::metadata(p).ok()?.modified().ok()?.elapsed().ok().map(|d| d.as_secs_f64()) }
+/// Percent-encode everything but unreserved characters (for one URL path segment or query value).
+pub fn url_encode(s: &str) -> String { pct(s) }
 fn pct(s: &str) -> String { s.bytes().map(|b| if b.is_ascii_alphanumeric() || b"-._~".contains(&b) { (b as char).to_string() } else { format!("%{:02X}", b) }).collect() }
 /// The user name inside a `scheme://user:password@host` URL, if any.
 pub fn url_user(s: &str) -> Option<String> {

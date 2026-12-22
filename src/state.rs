@@ -46,8 +46,24 @@ impl CamState {
 
 pub struct Session { pub user: String, pub admin: bool, pub last: i64, pub challenge: bool }
 
+/// The settings, shared copy-on-write: reading takes a cheap reference to the current version
+/// instead of copying the whole configuration (cameras, users, layouts…) on every call, which
+/// the camera threads and the web server do many times a second.
+pub struct CfgCell(RwLock<Arc<Json>>);
+pub struct CfgRead<'a>(std::sync::RwLockReadGuard<'a, Arc<Json>>);
+pub struct CfgWrite<'a>(std::sync::RwLockWriteGuard<'a, Arc<Json>>);
+impl std::ops::Deref for CfgRead<'_> { type Target = Json; fn deref(&self) -> &Json { &self.0 } }
+impl std::ops::Deref for CfgWrite<'_> { type Target = Json; fn deref(&self) -> &Json { &self.0 } }
+impl std::ops::DerefMut for CfgWrite<'_> { fn deref_mut(&mut self) -> &mut Json { Arc::make_mut(&mut self.0) } }
+impl CfgCell {
+    pub fn new(j: Json) -> Self { CfgCell(RwLock::new(Arc::new(j))) }
+    pub fn read(&self) -> Result<CfgRead<'_>, std::convert::Infallible> { Ok(CfgRead(self.0.read().unwrap_or_else(|e| e.into_inner()))) }
+    pub fn write(&self) -> Result<CfgWrite<'_>, std::convert::Infallible> { Ok(CfgWrite(self.0.write().unwrap_or_else(|e| e.into_inner()))) }
+    pub fn snapshot(&self) -> Arc<Json> { self.0.read().unwrap_or_else(|e| e.into_inner()).clone() }
+}
+
 pub struct App {
-    pub cfg: RwLock<Json>,
+    pub cfg: CfgCell,
     pub cfg_path: PathBuf,
     pub db: Db,
     pub data: PathBuf,
@@ -59,7 +75,8 @@ pub struct App {
 }
 
 impl App {
-    pub fn cfg(&self) -> Json { self.cfg.read().unwrap().clone() }
+    /// The current settings (a shared, read-only snapshot; clone it with `(*app.cfg()).clone()` to edit).
+    pub fn cfg(&self) -> Arc<Json> { self.cfg.snapshot() }
     /// Camera configuration with "Inherit from system" recording settings resolved.
     pub fn cam_cfg(&self, short: &str) -> Option<Json> {
         let g = self.cfg.read().unwrap();

@@ -5,6 +5,51 @@ Every release lists **Added**, **Changed**, **Fixed** and **Known limitations** 
 
 ---
 
+## 0.0.55
+
+### Security fixes
+- **Cross-site request protection.** Another web site open in the same browser could send commands to IrisRS using the browser's saved login (session cookie, remembered password, or "no login on the local network"), for example to turn the shield off or read the settings. Requests from other sites now have to carry their own session or user name and password. The session cookie is also marked `SameSite=Strict` (and `Secure` over HTTPS).
+- **No more open cross-origin access.** Every answer used to include `Access-Control-Allow-Origin: *`, so with "no login on the local network" switched on, any web page a local user visited could read the configuration export, including camera passwords. That header is gone.
+- **Password guessing is limited.** After 10 wrong passwords from one address within 10 minutes, that address is refused for 10 minutes and the log says so. This covers the login page, Basic logins and `user=`/`pw=` in addresses. Password checks now take the same time whether the password is nearly right or completely wrong.
+- **Login challenge flood.** Each unanswered login challenge was kept for 7 days, so a script could fill the server's memory. Unanswered challenges now expire after 2 minutes, and the number of sessions is capped.
+- **Request size limits.** The web server now refuses request and header lines over 16 KB, more than 100 headers, and bodies over 64 MB (with "413 Payload Too Large"), and reads bodies as they arrive instead of reserving the announced size first. At most 512 connections are served at once. Before, one connection could make IrisRS reserve 64 MB, or grow a header line without limit.
+- **Names in addresses are checked.** Camera and file names in `/image`, `/mjpg`, `/audio`, `/frame`, `/playback`, `/thumb` and `/sound` may only contain letters, digits, space, `-`, `_` and `.`. On Windows, `/image/..%5C..%5Csomefile` could read other `.jpg` files on the disk.
+- **Users limited to some cameras** could still see other cameras' plates (list and `plates.csv`), detected objects, bookmarks, search results and thumbnails, push events to any camera, change alarms, flag clips, and cancel or delete other people's exports. All of these now follow the user's camera list, and exports can only be cancelled or deleted by an administrator or the user who made them.
+- **Passwords no longer appear in the process list.** Camera logins, API keys, federation logins and the mail server password were passed to curl on its command line, where any program on the computer could read them. They are now handed to curl privately on its standard input.
+- **Outgoing requests are limited to http:// and https://**, including redirects, so a configured or typed `file://` or other address can't make curl read local files. Form fields are sent with `--form-string`, so a value starting with `@` can't attach a file.
+- **Email header injection.** Line breaks in the subject, To or From (for example from a camera name or plate text) could add extra mail headers. They are now replaced with spaces.
+- **Spreadsheet formula injection in `plates.csv`.** Plate text can come from outside (cameras, plate readers). Cells are now quoted, and values starting with `=`, `+`, `-` or `@` are prefixed with `'` so Excel never runs them as formulas.
+- **Settings folder locked down.** `C:\ProgramData\IrisRS` holds camera and user passwords and the HTTPS private key, and every user of the computer could read it. The setup program now restricts it to the service (Local System) and administrators.
+- **Default password warning.** While the `admin` user still has the password `admin`, administrators see a red bar at the top of every page with a link to change it.
+- Extra browser protection headers on every answer: `X-Frame-Options: SAMEORIGIN` (no clickjacking in frames), `X-Content-Type-Options: nosniff` and `Referrer-Policy: no-referrer` (session ids in addresses aren't passed to other sites).
+- Header values can no longer contain line breaks (file names in downloads are cleaned).
+- The "play sound" action quotes the file name safely for PowerShell.
+
+### Bug fixes
+- **Video seeking (Range requests):** a range starting past the end of a file produced a broken answer, and "last N bytes" ranges (`bytes=-500`) returned the start of the file instead. Both now work, and impossible ranges get "416 Range Not Satisfiable".
+- **Slow start-up with a large database:** loading each table compared every line against every row loaded so far, so a busy server with hundreds of thousands of motion or plate records could take minutes to start. Loading is now a single pass, and finding a record by id uses a binary search instead of a full scan.
+- **Database files grew forever:** every update (for example a recording being finished) added a line, and files were only rewritten when a table was full. A table is now compacted once its superseded lines outnumber its live rows, and the rewrite is buffered and flushed to disk before it replaces the old file.
+- **Settings could be lost in a power cut:** `irisrs.json` is now flushed to disk before it replaces the old file, so a crash can't leave an empty or half-written settings file that stops IrisRS from starting.
+
+### Faster and lighter
+- **Settings are shared instead of copied.** Reading the configuration used to copy the whole thing (every camera, user and layout) each time; the camera threads and web pages do that many times a second. It is now shared, and only copied when something changes.
+- **Storage use is counted at most once a minute.** The status bar asked every 3 seconds, in every open browser, and each time IrisRS listed every recording file on the disk. Changing storage settings or running housekeeping still counts right away.
+- **Federated servers are asked at most every 10 seconds** for their camera list, instead of on every refresh of every browser (each refresh could wait up to 4 seconds per server).
+- **The web page is cached by the browser** until the next version (ETag / 304), instead of downloading 216 KB on every visit.
+- **Motion detection does less work per frame:** each 4×4 block is counted once per frame and each zone's blocks are worked out when the camera starts, instead of scanning every pixel once per zone.
+
+### Downloads and instructions
+- **One link for the newest version:** every release also updates `irisrs-latest`, so
+  `https://github.com/meowserkat/claude-projects/releases/download/irisrs-latest/IrisRS-Setup.exe` always downloads the newest setup program.
+- **Portable zip** (`IrisRS-Portable-<version>.zip`) with every release: `irisrs.exe`, ffmpeg and curl, to run from any folder without installing.
+- Release notes on GitHub now come from this changelog, with install steps at the top.
+- **README rewritten** as a short step-by-step guide: download, install, log in, add cameras, upgrade, uninstall, where files are, help and security notes. The detailed reference follows below it.
+
+### Known limitations
+- Passwords are still stored as plain text in `irisrs.json`, because the Blue Iris-compatible login needs them; the folder is now readable only by administrators.
+- Users who reach IrisRS through a reverse proxy on another host name must make the proxy pass the original `Host` or `X-Forwarded-Host`, or browser commands are treated as coming from another site.
+- If the service's "Log on" account was changed from Local System, give that account access to `C:\ProgramData\IrisRS` again after upgrading.
+
 ## 0.0.54
 
 ### HTTPS web interface

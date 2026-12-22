@@ -41,7 +41,7 @@ impl Response {
     pub fn header(mut self, k: &str, v: &str) -> Self { self.headers.push((k.into(), v.into())); self }
 }
 
-fn reason(c: u16) -> &'static str { match c { 200 => "OK", 206 => "Partial Content", 302 => "Found", 400 => "Bad Request", 401 => "Unauthorized", 403 => "Forbidden", 404 => "Not Found", _ => "Error" } }
+fn reason(c: u16) -> &'static str { match c { 200 => "OK", 206 => "Partial Content", 302 => "Found", 304 => "Not Modified", 400 => "Bad Request", 401 => "Unauthorized", 403 => "Forbidden", 404 => "Not Found", 413 => "Payload Too Large", 416 => "Range Not Satisfiable", 429 => "Too Many Requests", _ => "Error" } }
 
 /// A browser connection: plain TCP or TLS (HTTPS).
 enum Conn { Plain(TcpStream), Tls(Box<rustls::StreamOwned<rustls::ServerConnection, TcpStream>>) }
@@ -62,11 +62,37 @@ pub static HTTPS: std::sync::OnceLock<Box<dyn Fn() -> Option<Arc<rustls::ServerC
 /// Redirect plain-HTTP browser requests to HTTPS (when HTTPS is on).
 pub static HTTP_REDIRECT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
 
+/// Most browser/camera connections served at once (each one is a thread; live MJPEG views and
+/// playback streams hold theirs open). Further connections are closed straight away instead of
+/// letting a flood of connections exhaust memory.
+const MAX_CONNECTIONS: usize = 512;
+static OPEN_CONNECTIONS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+struct ConnSlot;
+impl Drop for ConnSlot { fn drop(&mut self) { OPEN_CONNECTIONS.fetch_sub(1, std::sync::atomic::Ordering::Relaxed); } }
+/// Longest request line / header line accepted, and most header lines per request.
+const MAX_LINE: usize = 16 * 1024;
+const MAX_HEADERS: usize = 100;
+/// Largest request body (configuration imports, certificate and sound uploads, floor plans).
+const MAX_BODY: usize = 64 << 20;
+
+/// read_line with a length limit: a client sending an endless line can't use up memory.
+fn read_line_limited<R: BufRead>(r: &mut R, out: &mut String) -> std::io::Result<usize> {
+    let n = r.take(MAX_LINE as u64 + 1).read_line(out)?;
+    if n > MAX_LINE { return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "line too long")) }
+    Ok(n)
+}
+
 pub fn serve(addr: &str, handler: Arc<dyn Fn(Request) -> Response + Send + Sync>) -> std::io::Result<()> {
     let l = TcpListener::bind(addr)?;
     for s in l.incoming().flatten() {
+        if OPEN_CONNECTIONS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) >= MAX_CONNECTIONS {
+            OPEN_CONNECTIONS.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+            drop(s); continue
+        }
+        let slot = ConnSlot;
         let h = handler.clone();
         std::thread::spawn(move || {
+            let _slot = slot;
             let _ = s.set_read_timeout(Some(Duration::from_secs(30)));
             let tls = HTTPS.get().and_then(|f| f());
             // a TLS connection starts with a handshake record (0x16); anything else is plain HTTP
@@ -97,24 +123,32 @@ fn handle(s: Conn, h: Arc<dyn Fn(Request) -> Response + Send + Sync>) -> std::io
     let mut r = BufReader::new(s);
     loop {
         let mut line = String::new();
-        if r.read_line(&mut line)? == 0 { return Ok(()) }
+        if read_line_limited(&mut r, &mut line)? == 0 { return Ok(()) }
         let mut parts = line.split_whitespace();
         let (method, target) = (parts.next().unwrap_or("").to_string(), parts.next().unwrap_or("/").to_string());
         let mut headers = HashMap::new();
+        let mut n_headers = 0;
         loop {
-            let mut hl = String::new(); r.read_line(&mut hl)?;
+            let mut hl = String::new();
+            if read_line_limited(&mut r, &mut hl)? == 0 { return Ok(()) }
             let hl = hl.trim_end(); if hl.is_empty() { break }
+            n_headers += 1; if n_headers > MAX_HEADERS { return Ok(()) }
             if let Some((k, v)) = hl.split_once(':') { headers.insert(k.trim().to_ascii_lowercase(), v.trim().to_string()); }
         }
         let len: usize = headers.get("content-length").and_then(|v| v.parse().ok()).unwrap_or(0);
-        let mut body = vec![0; len.min(64 << 20)]; r.read_exact(&mut body)?;
+        if len > MAX_BODY {
+            let s = r.get_mut(); let _ = s.write_all(b"HTTP/1.1 413 Payload Too Large\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"); return Ok(())
+        }
+        // read the body as it arrives instead of reserving the announced size up front
+        let mut body = Vec::with_capacity(len.min(1 << 20));
+        if (&mut r).take(len as u64).read_to_end(&mut body)? < len { return Ok(()) }
         if headers.get("transfer-encoding").map(|t| t.to_ascii_lowercase().contains("chunked")).unwrap_or(false) {
             // e.g. cameras pushing events: <hex size>\r\n<data>\r\n … 0\r\n\r\n
             loop {
-                let mut sz = String::new(); r.read_line(&mut sz)?;
+                let mut sz = String::new(); read_line_limited(&mut r, &mut sz)?;
                 let n = usize::from_str_radix(sz.trim().split(';').next().unwrap_or("0"), 16).unwrap_or(0);
-                if n == 0 { let mut end = String::new(); let _ = r.read_line(&mut end); break }
-                if body.len() + n > 64 << 20 { break }
+                if n == 0 { let mut end = String::new(); let _ = read_line_limited(&mut r, &mut end); break }
+                if body.len() + n > MAX_BODY { return Ok(()) }
                 let mut chunk = vec![0; n]; r.read_exact(&mut chunk)?; body.extend_from_slice(&chunk);
                 let mut crlf = [0u8; 2]; r.read_exact(&mut crlf)?;
             }
@@ -133,8 +167,10 @@ fn handle(s: Conn, h: Arc<dyn Fn(Request) -> Response + Send + Sync>) -> std::io
         }
         let req = Request { method, path: util::url_decode(path), query, headers, body, peer: peer.clone(), tls };
         let resp = h(req);
-        let mut head = format!("HTTP/1.1 {} {}\r\nContent-Type: {}\r\nAccess-Control-Allow-Origin: *\r\nCache-Control: no-cache\r\n", resp.status, reason(resp.status), resp.ctype);
-        for (k, v) in &resp.headers { head += &format!("{k}: {v}\r\n"); }
+        let mut head = format!("HTTP/1.1 {} {}\r\nContent-Type: {}\r\nX-Content-Type-Options: nosniff\r\nX-Frame-Options: SAMEORIGIN\r\nReferrer-Policy: no-referrer\r\n", resp.status, reason(resp.status), resp.ctype);
+        if !resp.headers.iter().any(|(k, _)| k.eq_ignore_ascii_case("cache-control")) { head += "Cache-Control: no-cache\r\n"; }
+        // header values never contain line breaks (no response splitting through file names etc.)
+        for (k, v) in &resp.headers { head += &format!("{k}: {}\r\n", v.replace(['\r', '\n'], " ")); }
         match resp.body {
             Body::Bytes(b) => {
                 head += &format!("Content-Length: {}\r\n{}\r\n", b.len(), if keep { "" } else { "Connection: close\r\n" });
@@ -166,12 +202,18 @@ impl<'a> ClientReq<'a> {
 impl Client {
     pub fn send(&self, r: ClientReq) -> Result<(u16, Vec<u8>), String> {
         let mut c = Command::new(&self.curl);
-        c.args(["-sS", "-X", r.method, "--max-time", &r.timeout_s.to_string(), "-w", "\n%{http_code}"]);
-        if let Some((u, p)) = &r.auth { c.args(["--anyauth", "-u", &format!("{u}:{p}")]); }
+        // only web addresses: a typed or configured "file://" or "dict://" address must not make curl
+        // read local files or talk other protocols (also for redirects)
+        c.args(["-sS", "--proto", "=http,https", "--proto-redir", "=http,https", "-X", r.method, "--max-time", &r.timeout_s.to_string(), "-w", "\n%{http_code}"]);
+        // logins and headers (which carry passwords and API keys) go to curl on its standard input,
+        // never on the command line, where any program on the computer could read them
+        let mut conf = String::new();
+        if let Some((u, p)) = &r.auth { c.arg("--anyauth"); conf += &format!("user = {}\n", curl_quote(&format!("{u}:{p}"))); }
         if r.url.starts_with("https") && r.headers.iter().any(|(k, v)| k == "X-Insecure" && v == "1") { c.arg("-k"); }
         if let Ok(ca) = std::env::var("CURL_CA_BUNDLE") { c.args(["--cacert", &ca]); }
-        for (k, v) in &r.headers { c.arg("-H").arg(format!("{k}: {v}")); }
-        for (k, v) in &r.form { c.arg("-F").arg(format!("{k}={v}")); }
+        for (k, v) in &r.headers { if k != "X-Insecure" { conf += &format!("header = {}\n", curl_quote(&format!("{k}: {v}"))); } }
+        // --form-string: a value starting with @ or < is sent as text, never read from a file
+        for (k, v) in &r.form { c.arg("--form-string").arg(format!("{k}={v}")); }
         for (k, p) in &r.files { c.arg("-F").arg(format!("{k}=@{}", p.display())); }
         let mut tmp = None;
         if let Some(b) = &r.body {
@@ -179,8 +221,8 @@ impl Client {
             std::fs::write(&p, b).map_err(|e| e.to_string())?;
             c.arg("--data-binary").arg(format!("@{}", p.display())); tmp = Some(p);
         }
-        c.arg(r.url);
-        let out = c.output().map_err(|e| format!("curl: {e}"));
+        c.arg("--url").arg(r.url);
+        let out = run_with_config(c, &conf).map_err(|e| format!("curl: {e}"));
         if let Some(p) = tmp { let _ = std::fs::remove_file(p); }
         let out = out?;
         if !out.status.success() && out.stdout.is_empty() { return Err(String::from_utf8_lossy(&out.stderr).trim().to_string()) }
@@ -200,6 +242,9 @@ impl Client {
         let rcpts: Vec<String> = to.split([',', ';']).map(|r| { let r = r.trim(); r.rsplit_once('<').map(|x| x.1.trim_end_matches('>').trim()).unwrap_or(r).to_string() }).filter(|r| r.contains('@')).collect();
         if rcpts.is_empty() { return Err("no valid recipient address".into()) }
         let from = if from.trim().is_empty() { from_addr.as_str() } else { from };
+        // no line breaks in header fields: a camera name or plate text can't add mail headers
+        let one_line = |s: &str| s.replace(['\r', '\n'], " ");
+        let (from, to, subject) = (one_line(from), one_line(to), one_line(subject));
         let boundary = format!("b{}", util::rand_hex(16));
         let mut msg = format!("From: {from}\r\nTo: {to}\r\nSubject: {subject}\r\nMIME-Version: 1.0\r\nContent-Type: multipart/mixed; boundary={boundary}\r\n\r\n--{boundary}\r\nContent-Type: text/plain; charset=utf-8\r\n\r\n{body}\r\n");
         if let Some(p) = attach { if let Ok(d) = std::fs::read(p) {
@@ -213,9 +258,9 @@ impl Client {
         // smtps:// = TLS from the start; smtp:// = STARTTLS when the server offers it (plain for local relays)
         c.args(["-sS", "--connect-timeout", "15", "--max-time", "60", if url.starts_with("smtps://") { "--ssl-reqd" } else { "--ssl" }, "--url", url, "--mail-from", &from_addr]);
         for rc in &rcpts { c.args(["--mail-rcpt", rc]); }
-        if !user.is_empty() { c.args(["--user", &format!("{user}:{pass}")]); }
+        let conf = if user.is_empty() { String::new() } else { format!("user = {}\n", curl_quote(&format!("{user}:{pass}"))) };
         c.arg("-T").arg(&p).arg("-v");
-        let out = c.output().map_err(|e| e.to_string());
+        let out = run_with_config(c, &conf).map_err(|e| e.to_string());
         let _ = std::fs::remove_file(&p);
         let out = out?;
         // conversation with the mail server, password lines hidden
@@ -234,6 +279,23 @@ impl Client {
             Err(if last.is_empty() || last.starts_with('2') || last.starts_with('3') { curl_err } else { format!("mail server said: {last}  ({curl_err})") })
         }
     }
+}
+
+/// Quote a value for a curl config file ("..." with \\ and \" escaped, no line breaks).
+fn curl_quote(v: &str) -> String {
+    let mut o = String::from("\"");
+    for ch in v.chars() { match ch { '\\' => o.push_str("\\\\"), '"' => o.push_str("\\\""), '\r' | '\n' => o.push(' '), '\t' => o.push_str("\\t"), c => o.push(c) } }
+    o.push('"'); o
+}
+
+/// Run curl, handing it `conf` (curl config lines: logins, headers) on standard input with `-K -`.
+fn run_with_config(mut c: Command, conf: &str) -> std::io::Result<std::process::Output> {
+    use std::process::Stdio;
+    if conf.is_empty() { return c.stdin(Stdio::null()).output() }
+    c.args(["-K", "-"]).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
+    let mut child = c.spawn()?;
+    if let Some(mut si) = child.stdin.take() { let _ = si.write_all(conf.as_bytes()); }
+    child.wait_with_output()
 }
 
 /// Minimal MQTT 3.1.1 publish (QoS 0) over plain TCP.

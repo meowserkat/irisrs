@@ -78,6 +78,10 @@ Section "IrisRS" SecMain
   WriteUninstaller "$INSTDIR\uninstall.exe"
 
   CreateDirectory "$APPDATA\IrisRS"
+  ; The settings folder holds camera and user passwords and the HTTPS key: only the service
+  ; (Local System) and administrators may read it, not every user of this computer.
+  DetailPrint "Restricting access to the settings folder..."
+  nsExec::ExecToLog 'icacls "$APPDATA\IrisRS" /inheritance:r /grant:r *S-1-5-18:(OI)(CI)F *S-1-5-32-544:(OI)(CI)F /Q'
   DetailPrint "Installing the IrisRS NVR Windows service..."
   nsExec::ExecToLog '"$INSTDIR\irisrs.exe" --install-service "$APPDATA\IrisRS\irisrs.json"'
   Pop $0

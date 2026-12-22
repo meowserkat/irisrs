@@ -330,7 +330,10 @@ mod tests {
 }
 
 pub fn save(path: &Path, cfg: &Json) -> std::io::Result<()> {
+    // write a temporary file, flush it to disk, then swap it in: a crash or power cut can never
+    // leave a half-written irisrs.json behind
+    use std::io::Write;
     let tmp = path.with_extension("tmp");
-    std::fs::write(&tmp, cfg.pretty())?;
+    { let mut f = std::fs::File::create(&tmp)?; f.write_all(cfg.pretty().as_bytes())?; f.sync_all()?; }
     std::fs::rename(tmp, path)
 }
