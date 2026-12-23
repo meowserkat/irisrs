@@ -1,5 +1,6 @@
 //! Webserver: browser UI, Blue-Iris-style JSON interface (/json), HTTP interface
 //! (/image, /mjpg, /admin, /clip, /thumb), users & sessions (MD5 challenge login, Basic auth).
+use crate::config::{role_of, Role};
 use crate::http::{Body, Request, Response};
 use crate::json::Json;
 use crate::state::{App, CamCmd, Session};
@@ -10,7 +11,7 @@ use std::sync::Arc;
 
 const UI: &str = include_str!("ui.html");
 
-struct Auth { user: String, admin: bool, cams: String }
+struct Auth { user: String, role: Role, admin: bool, cams: String }
 
 fn find_user(app: &App, name: &str) -> Option<Json> { app.cfg().get("users").arr().iter().find(|u| u.get("name").s("") == name).cloned() }
 
@@ -57,7 +58,7 @@ fn cross_site(r: &Request) -> bool {
 fn safe_name(s: &str) -> bool { !s.is_empty() && s.len() <= 128 && !s.starts_with('.') && s.chars().all(|c| c.is_ascii_alphanumeric() || " -_.".contains(c)) }
 
 fn authenticate(app: &App, r: &Request, body: &Json) -> Option<Auth> {
-    let mk = |u: &Json| Auth { user: u.get("name").s(""), admin: u.get("admin").b(false), cams: u.get("cameras").s("*") };
+    let mk = |u: &Json| { let role = role_of(u); Auth { user: u.get("name").s(""), role, admin: role == Role::Admin, cams: u.get("cameras").s("*") } };
     let ok_user = |u: &Json| !u.get("lan_only").b(false) || r.is_lan();
     let ambient_ok = !cross_site(r);
     // session (sent explicitly in the request, or as the browser cookie for same-site requests)
@@ -77,8 +78,31 @@ fn authenticate(app: &App, r: &Request, body: &Json) -> Option<Auth> {
             _ => note_failure(app, r),
         }
     }
-    if ambient_ok && app.cfg().get("web").get("lan_no_auth").b(false) && r.is_lan() { return Some(Auth { user: "local".into(), admin: true, cams: "*".into() }) }
+    if ambient_ok && app.cfg().get("web").get("lan_no_auth").b(false) && r.is_lan() { return Some(Auth { user: "local".into(), role: Role::Admin, admin: true, cams: "*".into() }) }
     None
+}
+
+/// The least role needed for a JSON command. Anything not listed needs an administrator, so a new
+/// command is never open to other users by accident.
+fn cmd_role(cmd: &str, b: &Json) -> Role {
+    match cmd {
+        // live viewing (alertlist is limited to the last few minutes for view-only users)
+        "logout" | "status" | "camlist" | "layouts" | "maps" | "rtmpstatus" | "alertlist" => Role::Viewer,
+        // reviewing and downloading
+        "alarmlist" | "alarm" | "alertflag" | "clipflag" | "cliplist" | "timeline" | "recdays" | "recsearch" | "recexport" | "exportjobs" | "exportcancel" | "exportdelete" | "export"
+        | "objects" | "search" | "plates" | "bookmark" | "bookmarks" | "cases" | "case" => Role::Reviewer,
+        "platelist" if b.get("op").s("list") == "list" => Role::Reviewer,
+        _ => Role::Admin,
+    }
+}
+
+/// The same for the page and file addresses (first part of the path).
+fn path_role(seg: &[&str]) -> Role {
+    match seg {
+        ["image", ..] | ["mjpg", ..] | ["audio", ..] | ["fed", ..] | ["sound", ..] | ["thumb", ..] | ["api", "map", ..] => Role::Viewer,
+        ["frame", ..] | ["playback", ..] | ["clip", ..] | ["alertvideo", ..] | ["plates.csv"] | ["api", "event", ..] => Role::Reviewer,
+        _ => Role::Admin, // /admin, /api/config, log and audit exports, anything new
+    }
 }
 
 fn can_see(a: &Auth, cam: &str) -> bool { a.cams == "*" || a.cams.split(',').any(|c| c.trim() == cam) }
@@ -107,6 +131,7 @@ fn route(app: &Arc<App>, r: Request) -> Response {
     let seg: Vec<&str> = path.trim_matches('/').split('/').collect();
     // camera and file names in the address: no folders, no "..", no drive letters
     if seg.len() >= 2 && ["image", "mjpg", "audio", "frame", "playback", "thumb", "sound"].contains(&seg[0]) && !safe_name(seg[1]) { return Response::not_found() }
+    if auth.role < path_role(&seg) { return Response::new(403, "text/plain", "your user role does not allow this") }
     match seg.as_slice() {
         ["image", cam] => {
             if !can_see(&auth, cam) { return Response::new(403, "text/plain", "forbidden") }
@@ -179,6 +204,8 @@ fn route(app: &Arc<App>, r: Request) -> Response {
             match std::fs::read(app.db.dir.join("sounds").join(name)) { Ok(b) => Response::new(200, ct, b), Err(_) => Response::not_found() }
         }
         ["thumb", name] => {
+            // view-only users get the pictures of motion pop-ups, nothing else
+            if auth.role == Role::Viewer && !name.starts_with("alert_") { return Response::new(403, "text/plain", "your user role does not allow this") }
             if name.contains("..") || name.contains('/') || name.contains('\\') { return Response::not_found() }
             // pictures are named <kind>_<camera>_<time>; users limited to some cameras get only theirs
             if auth.cams != "*" && !name.starts_with("plate_") && !auth.cams.split(',').any(|c| { let c = c.trim(); !c.is_empty() && name.split_once('_').map(|x| x.1.starts_with(&format!("{c}_"))).unwrap_or(false) }) { return Response::new(403, "text/plain", "forbidden") }
@@ -329,6 +356,7 @@ fn route_more(app: &Arc<App>, r: Request, auth: &Auth, seg: &[&str]) -> Response
             if !auth.admin { return Response::new(403, "text/plain", "admin required") }
             if r.method == "POST" {
                 match Json::parse(&String::from_utf8_lossy(&r.body)) {
+                    Ok(c) if c.get("users").arr().iter().all(|u| role_of(u) != Role::Admin) => Response::new(400, "text/plain", "at least one user must have the Administrator role"),
                     Ok(mut c) if c.get("cameras").arr().iter().all(|c| !c.get("short").s("").is_empty()) => { crate::config::restore(&mut c, &app.cfg()); crate::config::backup(&app.cfg_path, &app.cfg(), "pre-edit"); *app.cfg.write().unwrap() = c; app.save_cfg(); crate::sync_cameras(app); app.log(0, "config", &format!("configuration updated by {}", auth.user)); Response::text("saved") }
                     Ok(_) => Response::new(400, "text/plain", "every camera needs a short name"),
                     Err(e) => Response::new(400, "text/plain", format!("invalid JSON: {e}")),
@@ -356,6 +384,21 @@ fn route_more(app: &Arc<App>, r: Request, auth: &Auth, seg: &[&str]) -> Response
             st.send(CamCmd::Trigger(memo));
             Response::text("ok")
         }
+        ["export", "log.txt"] => {
+            let mut rows = app.db.log.all();
+            rows.sort_by_key(|x| (x.get("time").i(0), x.get("ms").i(0), x.get("id").i(0)));
+            let lines = rows.into_iter().map(|mut e| {
+                crate::config::redact(&mut e);
+                let level = match e.get("level").i(0) { 1 => "WARN", 2 => "ERROR", 3 => "ALERT", _ => "INFO" };
+                format!("{}.{:03} {level:>5} {}: {}", util::fmt_time(e.get("time").i(0)), e.get("ms").i(0), e.get("obj").s(""), crate::util::mask_creds(&e.get("msg").s("")))
+            });
+            text_download(app, &r, auth, "log", lines)
+        }
+        ["export", "audit.txt"] => {
+            let lines = app.db.audit.all().into_iter().map(|x| format!("{}  user={}  ip={}  action={}  detail={}",
+                util::fmt_time(x.get("time").i(0)), x.get("user").s(""), x.get("ip").s(""), x.get("action").s(""), x.get("detail").dump()));
+            text_download(app, &r, auth, "audit", lines)
+        }
         ["plates.csv"] => {
             let mut s = String::from("time,last_seen,plate,camera,list,confidence,vehicle,make,model,color,region,reads\n");
             // cells are quoted, and text starting with = + - @ is prefixed with ' so spreadsheet programs
@@ -368,6 +411,14 @@ fn route_more(app: &Arc<App>, r: Request, auth: &Auth, seg: &[&str]) -> Response
         }
         _ => Response::not_found(),
     }
+}
+
+/// A list of lines as a text file download (Windows line endings, so Notepad shows it properly).
+fn text_download(app: &Arc<App>, r: &Request, auth: &Auth, what: &str, lines: impl Iterator<Item = String>) -> Response {
+    let mut body = String::new();
+    for l in lines { body.push_str(&l.replace(['\r', '\n'], " ")); body.push_str("\r\n"); }
+    crate::security::audit(app, &auth.user, &r.peer, &format!("{what}_export"), &Json::obj());
+    Response::new(200, "text/plain; charset=utf-8", body).header("Content-Disposition", &format!("attachment; filename=\"irisrs-{what}-{}.txt\"", util::fmt_file_time(util::now())))
 }
 
 fn serve_clip(app: &App, r: &Request, auth: &Auth, id: i64) -> Response {
@@ -441,9 +492,9 @@ pub fn json_cmd(app: &Arc<App>, r: &Request, b: &Json) -> Json {
                     let expect = util::md5_hex(&format!("{}:{}:{}", u.get("name").s(""), sid, u.get("password").s("")));
                     if same_secret(&expect, resp) && (!u.get("lan_only").b(false) || r.is_lan()) {
                         note_success(r);
-                        ss.insert(sid.to_string(), Session { user: u.get("name").s(""), admin: u.get("admin").b(false), last: util::now(), challenge: false });
+                        ss.insert(sid.to_string(), Session { user: u.get("name").s(""), admin: role_of(u) == Role::Admin, last: util::now(), challenge: false });
                         app.log(0, "web", &format!("user {} logged in from {}", u.get("name").s(""), r.peer));
-                        return Json::obj().with("result", "success").with("session", sid).with("data", Json::obj().with("admin", u.get("admin").b(false)).with("system name", app.cfg().get("system_name").s(""))
+                        return Json::obj().with("result", "success").with("session", sid).with("data", Json::obj().with("admin", role_of(u) == Role::Admin).with("role", role_of(u).key()).with("system name", app.cfg().get("system_name").s(""))
                             .with("version", crate::VERSION).with("profiles", app.cfg().get("profile_names").clone()));
                     }
                 }
@@ -458,8 +509,9 @@ pub fn json_cmd(app: &Arc<App>, r: &Request, b: &Json) -> Json {
             if let Some(us) = find_user(app, u) { if same_secret(&us.get("password").s("\0"), p) && (!us.get("lan_only").b(false) || r.is_lan()) {
                 note_success(r);
                 let sid = util::rand_hex(24);
-                ss.insert(sid.clone(), Session { user: u.into(), admin: us.get("admin").b(false), last: util::now(), challenge: false });
-                return Json::obj().with("result", "success").with("session", sid).with("data", Json::obj().with("admin", us.get("admin").b(false)).with("version", crate::VERSION));
+                ss.insert(sid.clone(), Session { user: u.into(), admin: role_of(&us) == Role::Admin, last: util::now(), challenge: false });
+                drop(ss); app.log(0, "web", &format!("user {u} logged in from {}", r.peer));
+                return Json::obj().with("result", "success").with("session", sid).with("data", Json::obj().with("admin", role_of(&us) == Role::Admin).with("role", role_of(&us).key()).with("version", crate::VERSION));
             }}
             drop(ss); app.log(1, "web", &format!("failed login from {}", r.peer)); note_failure(app, r);
             return fail("invalid credentials");
@@ -475,8 +527,10 @@ pub fn json_cmd(app: &Arc<App>, r: &Request, b: &Json) -> Json {
         let mut d = b.clone(); if let Json::Obj(m) = &mut d { m.remove("session"); m.remove("response"); m.remove("pw"); m.remove("pass"); } crate::config::redact(&mut d);
         crate::security::audit(app, &a.user, &r.peer, &cmd, &d);
     }
+    if a.role < cmd_role(&cmd, b) { return fail("your user role does not allow this") }
     match cmd.as_str() {
-        "logout" => { if let Some(s) = b.get("session").str() { app.sessions.lock().unwrap().remove(s); } ok(Json::Null) }
+        "logout" => { if let Some(s) = b.get("session").str() { app.sessions.lock().unwrap().remove(s); } app.log(0, "web", &format!("user {} logged out", a.user)); ok(Json::Null) }
+        "maps" => ok(app.cfg().get("maps").clone()),
         "status" => {
             if a.admin {
                 if let Some(s) = b.get("signal").num() { app.cfg.write().unwrap().set("shield", s != 0.0); app.save_cfg(); }
@@ -487,6 +541,7 @@ pub fn json_cmd(app: &Arc<App>, r: &Request, b: &Json) -> Json {
                 .with("uptime", app.uptime()).with("version", crate::VERSION).with("system name", app.cfg().get("system_name").s("")).with("load", load)
                 .with("clips", app.db.clips.len()).with("alerts", app.db.alerts.len()).with("storage", crate::services::folder_usage(app))
                 .with("profile_names", app.cfg().get("profile_names").clone())
+                .with("user", a.user.as_str()).with("role", a.role.key())
                 .with("default_password", a.admin && app.cfg().get("users").arr().iter().any(|u| u.get("name").s("") == "admin" && u.get("password").s("") == "admin")))
         }
         "camlist" => {
@@ -531,6 +586,12 @@ pub fn json_cmd(app: &Arc<App>, r: &Request, b: &Json) -> Json {
             let cams = cam_filter(app, b); let (s, e) = time_filter(b);
             let show_cancelled = b.get("view").s("") == "all" || b.get("cancelled").b(false);
             let flagged = b.get("view").s("") == "flagged";
+            if a.role == Role::Viewer {
+                // only what a motion pop-up needs: the last few minutes, without the recording
+                let since = util::now() - 300;
+                return ok(app.db.alerts.query(|x| can_see(&a, &x.get("camera").s("")) && x.get("time").i(0) >= since && !x.get("cancelled").b(false), 20).into_iter()
+                    .map(|mut x| { x.set("clip", Json::Null); x }).collect::<Vec<_>>());
+            }
             ok(app.db.alerts.query(|x| (cams.is_empty() || cams.contains(&x.get("camera").s(""))) && can_see(&a, &x.get("camera").s("")) && x.get("time").i(0) >= s && x.get("time").i(0) <= e
                 && (show_cancelled || !x.get("cancelled").b(false)) && (!flagged || x.get("flagged").b(false)), b.get("limit").i(500) as usize))
         }
@@ -1097,7 +1158,9 @@ fn json_cmd_tools(app: &Arc<App>, r: &Request, b: &Json, a: &Auth, cmd: &str) ->
         }),
         "dbreport" => ok(app.db.rebuild_report()),
         "housekeeping" => need_admin!({ crate::services::housekeeping(app); ok(crate::services::folder_usage_now(app)) }),
-        "export" => need_admin!({ let id = b.get("id").i(0); match crate::export::export(app, id, b) { Ok(v) => ok(v), Err(e) => fail(&e) } }),
+        "export" => { let id = b.get("id").i(0);
+            if !app.db.clips.get(id).map(|c| can_see(&a, &c.get("camera").s(""))).unwrap_or(false) { return fail("not found") }
+            match crate::export::export(app, id, b) { Ok(v) => ok(v), Err(e) => fail(&e) } }
         _ => fail("unknown command"),
     }
 }

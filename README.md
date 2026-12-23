@@ -35,6 +35,19 @@ IrisRS works out the camera's video streams, names it, tests it and starts recor
 Each camera's settings (recording, motion zones, AI and plates, privacy masks, PTZ) are under
 **Configuration → Camera settings**.
 
+## Users and roles
+
+Add people in **System settings → Users & access**, give each a password and pick a role:
+
+| Role | Can do |
+| --- | --- |
+| **Administrator** | Everything: cameras, PTZ, recording, settings, users, logs, deleting |
+| **Review and download** | Live view, playback, search, plates, alarms, cases and downloads |
+| **View only** | Live view and map |
+
+Each user only sees the menus their role allows. **Log out** is at the top right.
+The **Log** and **Audit** pages have an **Export to text file** button.
+
 ## Upgrade
 
 Download the newest [IrisRS-Setup.exe](https://github.com/meowserkat/claude-projects/releases/download/irisrs-latest/IrisRS-Setup.exe)
@@ -77,7 +90,7 @@ It runs only while its window is open. Only one copy of IrisRS runs at a time.
 ## Security notes
 
 - Change the default **admin / admin** login straight away, and give other people their own users
-  (users can be limited to some cameras, made view-only, or allowed only from your local network).
+  (each with a role, and optionally limited to some cameras or to your local network).
 - Ten wrong passwords from one address block that address for 10 minutes.
 - The web interface uses HTTPS. To get rid of the browser warning, upload a certificate for the server's name
   in System settings → General → HTTPS.

@@ -12,7 +12,7 @@ pub const DEFAULT: &str = r#"{
   "ffmpeg_auto_download": true,
   "recording": { "chunk_minutes": 15, "folder_layout": "camera/date", "mode": "continuous", "cleanup_days": 30, "pre_event_s": 4, "post_event_s": 0, "audio": true, "manual_minutes": 5, "redundant": true },
   "web": { "bind": "0.0.0.0", "port": 8081, "lan_no_auth": false, "realm": "IrisRS", "public_url": "", "https": true, "http_redirect": true },
-  "users": [ { "name": "admin", "password": "admin", "admin": true, "lan_only": false, "cameras": "*" } ],
+  "users": [ { "name": "admin", "password": "admin", "role": "admin", "admin": true, "lan_only": false, "cameras": "*" } ],
   "storage": {
     "new":     { "path": "", "max_gb": 0,  "max_age_days": 0,  "on_full": "move:stored" },
     "stored":  { "path": "", "max_gb": 0,  "max_age_days": 30, "on_full": "delete" },
@@ -264,7 +264,7 @@ pub fn import(current: &Json, incoming: &Json, mode: &str) -> Result<(Json, Vec<
         }
         o
     } else { notes.push("configuration replaced".into()); imp };
-    if out.get("users").arr().iter().all(|u| !u.get("admin").b(false)) { return Err("import would leave no admin user; refused".into()) }
+    if out.get("users").arr().iter().all(|u| role_of(u) != Role::Admin) { return Err("import would leave no admin user; refused".into()) }
     let added = migrate(&mut out);
     if !added.is_empty() { notes.push(format!("{} newer setting(s) filled with defaults", added.len())); }
     Ok((out, notes))
@@ -289,6 +289,32 @@ pub fn list_backups(path: &Path) -> Vec<Json> {
     }).collect();
     v.sort_by_key(|b| -b.get("time").i(0));
     v
+}
+
+/// What a user may do. Each role includes everything the one before it can.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
+pub enum Role {
+    /// "View only": watch the cameras live (and the map).
+    Viewer,
+    /// "Review and download": live, plus playback, search, plates, alarms, cases and downloads.
+    Reviewer,
+    /// "Administrator": everything, including cameras, settings, users, logs and deleting.
+    Admin,
+}
+impl Role {
+    pub fn key(self) -> &'static str { match self { Role::Viewer => "viewer", Role::Reviewer => "reviewer", Role::Admin => "admin" } }
+}
+/// A user's role. Users saved before roles existed have only the "admin" switch: administrators
+/// stay administrators and everyone else becomes "review and download", so they keep their access
+/// to recordings.
+pub fn role_of(u: &Json) -> Role {
+    match u.get("role").s("").as_str() {
+        "admin" => Role::Admin,
+        "reviewer" => Role::Reviewer,
+        "viewer" => Role::Viewer,
+        "" => if u.get("admin").b(false) { Role::Admin } else { Role::Reviewer },
+        _ => Role::Viewer, // a mistyped role gets the least access
+    }
 }
 
 #[cfg(test)]

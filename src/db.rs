@@ -152,7 +152,8 @@ impl Db {
 pub fn log(db: &Db, level: i64, source: &str, msg: &str) {
     let masked = util::mask_creds(msg); let msg = masked.as_str();
     eprintln!("{}", util::console_line(level, source, msg));
-    db.log.insert(Json::obj().with("level", level).with("obj", source).with("msg", msg));
+    let t = util::now_ms();
+    db.log.insert(Json::obj().with("time", t / 1000).with("ms", t % 1000).with("level", level).with("obj", source).with("msg", msg));
 }
 
 #[cfg(test)]

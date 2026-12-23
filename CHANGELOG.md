@@ -5,6 +5,31 @@ Every release lists **Added**, **Changed**, **Fixed** and **Known limitations** 
 
 ---
 
+## 0.0.56
+
+### User roles
+- Every user now has a role, chosen in **System settings → Users & access**:
+  - **Administrator:** everything, including cameras, PTZ, manual recording, settings, users, the log and audit trail, and deleting.
+  - **Review and download:** live view and map, plus playback, recordings, clips, alerts, alarms, plates, search, bookmarks, cases and downloads.
+  - **View only:** live view and map, with sound and motion pop-ups. No playback or downloads.
+- Menus and buttons a user may not use are hidden, and the server refuses those requests too.
+- **Existing users:** administrators stay administrators. Everyone else becomes **Review and download**, so they keep their access to recordings. Unlike before, they can no longer move PTZ cameras, start manual recording, take snapshots or trigger alerts.
+- New users start as **View only**.
+- Settings can't be saved without at least one administrator.
+
+### Added
+- **Log out** button at the top right, next to your user name and role.
+- **Export to text file** on the Log and Audit pages. The file holds every stored entry, not only the newest 500 shown on screen.
+
+### Changed
+- Times in the web interface are always **24-hour** (`2026-12-22 18:24:43`). The Log page also shows milliseconds, like the console window. The console format is unchanged.
+- The live view now fits the browser window without scrolling, including when the warning bar or a second row of buttons is showing.
+- When the web port is already taken, the error now says so and what to check.
+
+### Known limitations
+- The date and time pickers (Recordings search, Go to time) are drawn by the browser and follow the computer's own 12/24-hour setting.
+- Log entries written before this version show `.000` milliseconds.
+
 ## 0.0.55
 
 ### Security fixes
