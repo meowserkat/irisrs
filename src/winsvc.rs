@@ -183,9 +183,12 @@ fn under_env(dir: &std::path::Path, vars: &[&str]) -> bool {
     vars.iter().filter_map(std::env::var_os).any(|v| !v.is_empty() && low(dir).starts_with(low(std::path::Path::new(&v))))
 }
 
+/// A program that comes with Windows, by full path (another "whoami" may come first on the PATH).
+fn system32(name: &str) -> std::path::PathBuf { std::path::PathBuf::from(std::env::var_os("SystemRoot").unwrap_or_else(|| "C:\\Windows".into())).join("System32").join(name) }
+
 /// SID of the Windows user running this.
 fn my_sid() -> Option<String> {
-    let o = std::process::Command::new("whoami").args(["/user", "/fo", "csv", "/nh"]).output().ok()?;
+    let o = std::process::Command::new(system32("whoami.exe")).args(["/user", "/fo", "csv", "/nh"]).output().ok()?;
     let t = String::from_utf8_lossy(&o.stdout).to_string();
     t.trim().rsplit(',').next().map(|s| s.trim().trim_matches('"').to_string()).filter(|s| s.starts_with("S-1-"))
 }
@@ -200,7 +203,7 @@ fn lock_folder(dir: &std::path::Path) -> Result<(), String> {
     if under_env(dir, &["ProgramFiles", "ProgramW6432", "ProgramFiles(x86)"]) { return Ok(()) } // Windows protects these
     if !is_own_folder(dir) { return Err(format!("other Windows users may be able to change {}, which the service runs from. Move IrisRS to its own folder, such as C:\\irisrs, and install the service again.", dir.display())) }
     std::fs::create_dir_all(dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
-    let icacls = |args: &[&str]| std::process::Command::new("icacls").arg(dir).args(args).output();
+    let icacls = |args: &[&str]| std::process::Command::new(system32("icacls.exe")).arg(dir).args(args).output();
     // take over files other users made there, and drop permissions set on single files
     let _ = icacls(&["/setowner", &format!("*{ADMINS}"), "/T", "/C", "/L", "/Q"]);
     let _ = icacls(&["/reset", "/T", "/C", "/L", "/Q"]);
@@ -217,7 +220,8 @@ fn lock_folder(dir: &std::path::Path) -> Result<(), String> {
 
 /// Does this file belong to an administrator, Windows itself or the person installing?
 fn owned_by_installer(p: &std::path::Path) -> bool {
-    let o = std::process::Command::new("powershell").args(["-NoProfile", "-NonInteractive", "-Command", "(Get-Acl -LiteralPath $env:IRISRS_FILE).GetOwner([System.Security.Principal.SecurityIdentifier]).Value"]).env("IRISRS_FILE", p).output();
+    // .NET directly instead of Get-Acl: that needs a module Windows PowerShell can't load when it is started from PowerShell 7
+    let o = std::process::Command::new(system32("WindowsPowerShell\\v1.0\\powershell.exe")).args(["-NoProfile", "-NonInteractive", "-Command", "[System.IO.File]::GetAccessControl($env:IRISRS_FILE).GetOwner([System.Security.Principal.SecurityIdentifier]).Value"]).env("IRISRS_FILE", p).output();
     let owner = o.map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string()).unwrap_or_default();
     owner == SYSTEM || owner == ADMINS || (!owner.is_empty() && my_sid().as_deref() == Some(owner.as_str()))
 }
