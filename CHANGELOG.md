@@ -15,7 +15,7 @@ Every release lists **Added**, **Changed**, **Fixed** and **Known limitations** 
 - **Windows service folder.** When the service runs from a folder such as `C:\irisrs`, every Windows user of the computer could usually change its program or settings and so gain full system rights.
   - Installing the service, or running the setup program, now restricts the IrisRS folder to the service, administrators and the person installing. Other Windows users can no longer open it.
   - Only folders with `irisrs` in their name are restricted. For any other folder, the installer shows a warning instead.
-  - Setup takes over an old `\irisrs\irisrs.json` only if it belongs to an administrator or the person installing.
+  - Setup takes over an old `\irisrs\irisrs.json` only if it belongs to an administrator or the person installing. Otherwise it is left unused (renamed to `irisrs.other-user.json` if the program is in the same folder), and the installer says so.
 - **Users limited to some cameras:**
   - A recordings search or export that named only cameras they can't see returned details of every camera's recordings, or exported all of their own cameras. It now returns nothing.
   - They could open and change every case. They now see only the cases they made and cases whose evidence is all from their cameras, and can only add evidence from their cameras.

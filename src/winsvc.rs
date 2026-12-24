@@ -116,12 +116,22 @@ pub fn install(cfg_path: &std::path::Path) -> Result<String, String> {
     let mut notes = String::new();
     // first install by the setup program on a server that ran IrisRS from a folder before (e.g. D:\irisrs):
     // keep using those settings instead of starting empty
-    if !exists && !cfg.is_file() {
+    if !exists && !cfg.is_file() && under_env(&cfg, &["ProgramData"]) {
         if let Some(old) = ('C'..='Z').map(|d| std::path::PathBuf::from(format!("{d}:\\irisrs\\irisrs.json"))).find(|p| p.is_file()) {
             // settings can name programs to run, and the service runs with full system rights: only
             // take them over from a file that an administrator or the person installing made
             if owned_by_installer(&old) { cfg = old; }
-            else { notes += &format!("\nFound {} but did not use it, because it belongs to another Windows user. To use it anyway: irisrs.exe --install-service \"{}\"", old.display(), old.display()); }
+            else {
+                // locking the program's folder below makes administrators the owner of everything in it:
+                // set the file aside first, or the next setup would take it for a trusted one
+                let mut old = old;
+                if exe.parent().is_some_and(|d| old.starts_with(d)) || old.parent().is_some_and(|d| exe.starts_with(d)) {
+                    let aside = old.with_file_name("irisrs.other-user.json");
+                    std::fs::rename(&old, &aside).map_err(|e| format!("could not set aside {}, which belongs to another Windows user: {e}", old.display()))?;
+                    old = aside;
+                }
+                notes += &format!("\nFound {} but did not use it, because it belongs to another Windows user. To use it anyway: irisrs.exe --install-service \"{}\"", old.display(), old.display());
+            }
         }
     }
     if exists {
