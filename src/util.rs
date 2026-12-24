@@ -98,19 +98,22 @@ pub fn fmt_file_time(ts: i64) -> String {
 }
 pub fn start_of_day(ts: i64) -> i64 { let (y, m, d, ..) = civil(ts); from_civil(y, m, d, 0, 0, 0) }
 
-pub fn rand_u64() -> u64 {
-    // xorshift seeded from time + address entropy; adequate for session ids, not crypto keys.
-    use std::sync::atomic::{AtomicU64, Ordering};
-    static S: AtomicU64 = AtomicU64::new(0);
-    let mut x = S.load(Ordering::Relaxed);
-    if x == 0 { x = (now_ms() as u64) ^ (&x as *const _ as u64).rotate_left(17) ^ 0x9E3779B97F4A7C15; }
-    x ^= x << 13; x ^= x >> 7; x ^= x << 17;
-    let mut urand = [0u8; 8];
-    if let Ok(mut f) = std::fs::File::open("/dev/urandom") { use std::io::Read; let _ = f.read_exact(&mut urand); }
-    x ^= u64::from_le_bytes(urand);
-    S.store(x, Ordering::Relaxed);
-    x
+/// Fill `b` from the operating system's cryptographic random source (session ids, keys, tokens).
+/// There is no fallback: without secure random numbers nobody may be logged in.
+#[cfg(windows)]
+pub fn secure_random(b: &mut [u8]) {
+    #[link(name = "bcrypt")]
+    extern "system" { fn BCryptGenRandom(alg: *mut std::ffi::c_void, buf: *mut u8, len: u32, flags: u32) -> i32; }
+    const USE_SYSTEM_PREFERRED_RNG: u32 = 2;
+    let r = unsafe { BCryptGenRandom(std::ptr::null_mut(), b.as_mut_ptr(), b.len() as u32, USE_SYSTEM_PREFERRED_RNG) };
+    assert!(r >= 0, "Windows could not provide secure random numbers (0x{r:08x})");
 }
+#[cfg(not(windows))]
+pub fn secure_random(b: &mut [u8]) {
+    use std::io::Read;
+    std::fs::File::open("/dev/urandom").and_then(|mut f| f.read_exact(b)).expect("no secure random numbers from /dev/urandom");
+}
+pub fn rand_u64() -> u64 { let mut b = [0u8; 8]; secure_random(&mut b); u64::from_le_bytes(b) }
 pub fn rand_hex(n: usize) -> String { let mut s = String::new(); while s.len() < n { s += &format!("{:016x}", rand_u64()); } s.truncate(n); s }
 
 /// Replace the password in every `scheme://user:password@host` inside `s` with ********.

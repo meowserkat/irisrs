@@ -57,6 +57,17 @@ fn cross_site(r: &Request) -> bool {
 /// Camera / file name taken from a URL: letters, digits, space, - _ . only (no folders, no "..").
 fn safe_name(s: &str) -> bool { !s.is_empty() && s.len() <= 128 && !s.starts_with('.') && s.chars().all(|c| c.is_ascii_alphanumeric() || " -_.".contains(c)) }
 
+/// Remembers which password a session was opened with, without keeping the password itself.
+fn pw_mark(u: &Json) -> [u8; 32] { util::sha256(u.get("password").s("").as_bytes()) }
+/// The session a request was sent with (in the address or the browser cookie).
+fn session_id(r: &Request) -> Option<String> { r.q("session").map(String::from).or_else(|| r.cookie("session")) }
+/// After an administrator saves the settings: whoever saved them stays logged in, even if they
+/// changed their own password. Every other session of a user whose password changed ends.
+fn keep_own_session(app: &App, r: &Request, user: &str) {
+    let (Some(sid), Some(u)) = (session_id(r), find_user(app, user)) else { return };
+    if let Some(s) = app.sessions.lock().unwrap().get_mut(&sid) { if !s.challenge && s.user == user { s.pw = pw_mark(&u); } }
+}
+
 fn authenticate(app: &App, r: &Request, body: &Json) -> Option<Auth> {
     let mk = |u: &Json| { let role = role_of(u); Auth { user: u.get("name").s(""), role, admin: role == Role::Admin, cams: u.get("cameras").s("*") } };
     let ok_user = |u: &Json| !u.get("lan_only").b(false) || r.is_lan();
@@ -65,7 +76,10 @@ fn authenticate(app: &App, r: &Request, body: &Json) -> Option<Auth> {
     let sid = body.get("session").str().map(String::from).or_else(|| r.q("session").map(String::from)).or_else(|| if ambient_ok { r.cookie("session") } else { None });
     if let Some(sid) = sid {
         let mut ss = app.sessions.lock().unwrap();
-        if let Some(s) = ss.get_mut(&sid) { if !s.challenge && util::now() - s.last < 7 * 86400 { s.last = util::now(); let u = find_user(app, &s.user)?; return if ok_user(&u) { Some(mk(&u)) } else { None } } }
+        if let Some(s) = ss.get_mut(&sid) { if !s.challenge && util::now() - s.last < 7 * 86400 { s.last = util::now(); let u = find_user(app, &s.user)?;
+            // the password was changed since this login: the session ends
+            if s.pw != pw_mark(&u) { ss.remove(&sid); return None }
+            return if ok_user(&u) { Some(mk(&u)) } else { None } } }
     }
     // basic auth / query credentials
     let basic = if ambient_ok { r.header("authorization").and_then(|h| h.strip_prefix("Basic ")).map(|b| String::from_utf8_lossy(&util::b64_decode(b)).to_string())
@@ -120,7 +134,7 @@ fn route(app: &Arc<App>, r: Request) -> Response {
         return Response::new(200, "text/html; charset=utf-8", UI).header("ETag", &etag).header("Cache-Control", "no-cache")
     }
     if path == "/json" {
-        let body = Json::parse(&String::from_utf8_lossy(&r.body)).unwrap_or_default();
+        let body = Json::parse_request(&String::from_utf8_lossy(&r.body)).unwrap_or_default();
         return Response::json(&json_cmd(app, &r, &body));
     }
     if path == "/axis/lpv" || path == "/lpv" { return crate::lpv::handle(app, &r) }
@@ -208,7 +222,9 @@ fn route(app: &Arc<App>, r: Request) -> Response {
             if auth.role == Role::Viewer && !name.starts_with("alert_") { return Response::new(403, "text/plain", "your user role does not allow this") }
             if name.contains("..") || name.contains('/') || name.contains('\\') { return Response::not_found() }
             // pictures are named <kind>_<camera>_<time>; users limited to some cameras get only theirs
-            if auth.cams != "*" && !name.starts_with("plate_") && !auth.cams.split(',').any(|c| { let c = c.trim(); !c.is_empty() && name.split_once('_').map(|x| x.1.starts_with(&format!("{c}_"))).unwrap_or(false) }) { return Response::new(403, "text/plain", "forbidden") }
+            // (plate pictures carry the plate instead of the camera: look up the sighting)
+            if auth.cams != "*" && !if name.starts_with("plate_") { !app.db.plates.query(|p| p.get("image").str() == Some(*name) && can_see(&auth, &p.get("camera").s("")), 1).is_empty() }
+                else { thumb_camera(name).map(|c| can_see(&auth, c)).unwrap_or(false) } { return Response::new(403, "text/plain", "forbidden") }
             match std::fs::read(app.db.thumb_path(name)) { Ok(b) => Response::new(200, "image/jpeg", b), Err(_) => Response::not_found() }
         }
         ["frame", cam] => {
@@ -319,7 +335,7 @@ fn route_more(app: &Arc<App>, r: Request, auth: &Auth, seg: &[&str]) -> Response
                 }
                 "import" => {
                     let mode = r.q("mode").unwrap_or("replace").to_string();
-                    let inc = match Json::parse(&String::from_utf8_lossy(&r.body)) { Ok(j) => j, Err(e) => return Response::new(400, "text/plain", format!("invalid JSON: {e}")) };
+                    let inc = match Json::parse_request(&String::from_utf8_lossy(&r.body)) { Ok(j) => j, Err(e) => return Response::new(400, "text/plain", format!("invalid JSON: {e}")) };
                     match crate::config::import(&app.cfg(), &inc, &mode) {
                         Ok((newc, notes)) => {
                             let bak = crate::config::backup(&app.cfg_path, &app.cfg(), "pre-import");
@@ -355,9 +371,9 @@ fn route_more(app: &Arc<App>, r: Request, auth: &Auth, seg: &[&str]) -> Response
         ["api", "config"] => {
             if !auth.admin { return Response::new(403, "text/plain", "admin required") }
             if r.method == "POST" {
-                match Json::parse(&String::from_utf8_lossy(&r.body)) {
+                match Json::parse_request(&String::from_utf8_lossy(&r.body)) {
                     Ok(c) if c.get("users").arr().iter().all(|u| role_of(u) != Role::Admin) => Response::new(400, "text/plain", "at least one user must have the Administrator role"),
-                    Ok(mut c) if c.get("cameras").arr().iter().all(|c| !c.get("short").s("").is_empty()) => { crate::config::restore(&mut c, &app.cfg()); crate::config::backup(&app.cfg_path, &app.cfg(), "pre-edit"); *app.cfg.write().unwrap() = c; app.save_cfg(); crate::sync_cameras(app); app.log(0, "config", &format!("configuration updated by {}", auth.user)); Response::text("saved") }
+                    Ok(mut c) if c.get("cameras").arr().iter().all(|c| !c.get("short").s("").is_empty()) => { crate::config::restore(&mut c, &app.cfg()); crate::config::backup(&app.cfg_path, &app.cfg(), "pre-edit"); *app.cfg.write().unwrap() = c; app.save_cfg(); keep_own_session(app, &r, &auth.user); crate::sync_cameras(app); app.log(0, "config", &format!("configuration updated by {}", auth.user)); Response::text("saved") }
                     Ok(_) => Response::new(400, "text/plain", "every camera needs a short name"),
                     Err(e) => Response::new(400, "text/plain", format!("invalid JSON: {e}")),
                 }
@@ -367,7 +383,7 @@ fn route_more(app: &Arc<App>, r: Request, auth: &Auth, seg: &[&str]) -> Response
             // Generic camera event webhook (Axis Event/Action rules "Send notification", AXIS License Plate Verifier, etc.)
             if !can_see(auth, cam) { return Response::new(403, "text/plain", "forbidden") }
             let Some(st) = app.cam(cam) else { return Response::not_found() };
-            let body = Json::parse(&String::from_utf8_lossy(&r.body)).unwrap_or_default();
+            let body = Json::parse_request(&String::from_utf8_lossy(&r.body)).unwrap_or_default();
             let pick = |keys: &[&str]| -> String { for k in keys { if let Some(v) = r.q(k) { return v.to_string() } let sv = |v: &Json| match v { Json::Str(s) => Some(s.clone()), Json::Num(n) => Some(n.to_string()), _ => None }; if let Some(s) = sv(body.get(k)) { return s } for sub in ["data", "event", "result", "plate"] { if let Some(s) = sv(body.get(sub).get(k)) { return s } } } String::new() };
             let plate = pick(&["plate", "plateText", "plateUTF8", "licensePlate", "license_plate", "text"]);
             if !plate.is_empty() {
@@ -421,9 +437,65 @@ fn text_download(app: &Arc<App>, r: &Request, auth: &Auth, what: &str, lines: im
     Response::new(200, "text/plain; charset=utf-8", body).header("Content-Disposition", &format!("attachment; filename=\"irisrs-{what}-{}.txt\"", util::fmt_file_time(util::now())))
 }
 
+/// The camera in a picture name: <kind>_<camera>_<yyyymmdd>_<hhmmss>_<random>.jpg
+fn thumb_camera(name: &str) -> Option<&str> {
+    let mut p = name.rsplitn(4, '_');
+    let (_, time, date) = (p.next()?, p.next()?, p.next()?);
+    let digits = |s: &str, n: usize| s.len() == n && s.bytes().all(|c| c.is_ascii_digit());
+    if !digits(time, 6) || !digits(date, 8) { return None }
+    p.next()?.split_once('_').map(|x| x.1).filter(|c| !c.is_empty())
+}
+
+/// May this user open this recording, snapshot or export? An export of several cameras needs all of them.
+fn can_see_clip(a: &Auth, c: &Json) -> bool {
+    let cams = c.get("cameras").arr();
+    if c.get("type").s("") == "export" && !cams.is_empty() { return cams.iter().all(|x| can_see(a, &x.s(""))) }
+    can_see(a, &c.get("camera").s(""))
+}
+
+fn case_item_camera(app: &App, kind: &str, id: i64) -> Option<String> {
+    let t = match kind { "clip" => &app.db.clips, "alert" => &app.db.alerts, "plate" => &app.db.plates, "bookmark" => &app.db.bookmarks, _ => return None };
+    t.get(id).map(|x| x.get("camera").s(""))
+}
+fn can_see_case_item(app: &App, a: &Auth, kind: &str, id: i64) -> bool {
+    if kind == "clip" { return app.db.clips.get(id).map(|c| can_see_clip(a, &c)).unwrap_or(false) }
+    case_item_camera(app, kind, id).map(|c| can_see(a, &c)).unwrap_or(false)
+}
+/// Users limited to some cameras may open the cases they made, and cases whose evidence is all from
+/// their cameras. Everyone else with the role sees every case.
+fn can_see_case(app: &App, a: &Auth, c: &Json) -> bool {
+    if a.admin || a.cams == "*" || c.get("owner").s("") == a.user { return true }
+    let items = c.get("items").arr();
+    !items.is_empty() && items.iter().all(|i| can_see_case_item(app, a, &i.get("kind").s(""), i.get("id").i(0)))
+}
+
+/// Cameras for a recordings search or export: the requested ones the user may see, or all of theirs
+/// when none were named. An empty answer means "none", never "all".
+fn allowed_cams(app: &App, a: &Auth, b: &Json) -> Vec<String> {
+    let asked = b.get("cameras").arr();
+    if asked.is_empty() { app.cfg().get("cameras").arr().iter().map(|c| c.get("short").s("")).filter(|c| can_see(a, c)).collect() }
+    else { asked.iter().map(|x| x.s("")).filter(|c| !c.is_empty() && can_see(a, c)).collect() }
+}
+
+/// The plate list as a user limited to some cameras may see it: only plates read by their cameras,
+/// with the counts, times and picture of those reads.
+fn plates_for(app: &App, a: &Auth, rows: Vec<Json>) -> Vec<Json> {
+    if a.cams == "*" { return rows }
+    let mut seen: std::collections::HashMap<String, (i64, i64, Json)> = Default::default(); // plate -> reads, first seen, newest sighting
+    for s in app.db.plates.query(|s| can_see(a, &s.get("camera").s("")), usize::MAX) { // newest first
+        let t = s.get("time").i(0);
+        let e = seen.entry(s.get("plate").s("")).or_insert_with(|| (0, t, s)); e.0 += 1; e.1 = e.1.min(t);
+    }
+    rows.into_iter().filter_map(|mut k| {
+        let (n, first, s) = seen.get(&k.get("plate").s(""))?;
+        k.set("count", *n); k.set("first_seen", *first); k.set("last_seen", s.get("last_seen").clone()); k.set("last_camera", s.get("camera").clone()); k.set("image", s.get("image").clone());
+        Some(k)
+    }).collect()
+}
+
 fn serve_clip(app: &App, r: &Request, auth: &Auth, id: i64) -> Response {
     let Some(c) = app.db.clips.get(id) else { return Response::not_found() };
-    if !can_see(auth, &c.get("camera").s("")) { return Response::new(403, "text/plain", "forbidden") }
+    if !can_see_clip(auth, &c) { return Response::new(403, "text/plain", "forbidden") }
     let path = c.get("path").s("");
     let Ok(mut f) = std::fs::File::open(&path) else { return Response::not_found() };
     let len = f.metadata().map(|m| m.len()).unwrap_or(0);
@@ -492,7 +564,7 @@ pub fn json_cmd(app: &Arc<App>, r: &Request, b: &Json) -> Json {
                     let expect = util::md5_hex(&format!("{}:{}:{}", u.get("name").s(""), sid, u.get("password").s("")));
                     if same_secret(&expect, resp) && (!u.get("lan_only").b(false) || r.is_lan()) {
                         note_success(r);
-                        ss.insert(sid.to_string(), Session { user: u.get("name").s(""), admin: role_of(u) == Role::Admin, last: util::now(), challenge: false });
+                        ss.insert(sid.to_string(), Session { user: u.get("name").s(""), admin: role_of(u) == Role::Admin, last: util::now(), challenge: false, pw: pw_mark(u) });
                         app.log(0, "web", &format!("user {} logged in from {}", u.get("name").s(""), r.peer));
                         return Json::obj().with("result", "success").with("session", sid).with("data", Json::obj().with("admin", role_of(u) == Role::Admin).with("role", role_of(u).key()).with("system name", app.cfg().get("system_name").s(""))
                             .with("version", crate::VERSION).with("profiles", app.cfg().get("profile_names").clone()));
@@ -509,7 +581,7 @@ pub fn json_cmd(app: &Arc<App>, r: &Request, b: &Json) -> Json {
             if let Some(us) = find_user(app, u) { if same_secret(&us.get("password").s("\0"), p) && (!us.get("lan_only").b(false) || r.is_lan()) {
                 note_success(r);
                 let sid = util::rand_hex(24);
-                ss.insert(sid.clone(), Session { user: u.into(), admin: role_of(&us) == Role::Admin, last: util::now(), challenge: false });
+                ss.insert(sid.clone(), Session { user: u.into(), admin: role_of(&us) == Role::Admin, last: util::now(), challenge: false, pw: pw_mark(&us) });
                 drop(ss); app.log(0, "web", &format!("user {u} logged in from {}", r.peer));
                 return Json::obj().with("result", "success").with("session", sid).with("data", Json::obj().with("admin", role_of(&us) == Role::Admin).with("role", role_of(&us).key()).with("version", crate::VERSION));
             }}
@@ -517,7 +589,7 @@ pub fn json_cmd(app: &Arc<App>, r: &Request, b: &Json) -> Json {
             return fail("invalid credentials");
         }
         let sid = util::rand_hex(24);
-        ss.insert(sid.clone(), Session { user: String::new(), admin: false, last: util::now(), challenge: true });
+        ss.insert(sid.clone(), Session { user: String::new(), admin: false, last: util::now(), challenge: true, pw: [0; 32] });
         return Json::obj().with("result", "fail").with("session", sid);
     }
     let Some(a) = authenticate(app, r, b) else { return fail("authentication required") };
@@ -616,7 +688,7 @@ pub fn json_cmd(app: &Arc<App>, r: &Request, b: &Json) -> Json {
         "plates" => { let mut q = b.clone(); if q.get("start").is_null() { q.set("start", b.get("startdate").i(0)); } ok(crate::lpr::search(app, &q).into_iter().filter(|p| can_see(&a, &p.get("camera").s(""))).collect::<Vec<_>>()) }
         "platelist" => {
             match b.get("op").s("list").as_str() {
-                "list" => { let l = b.get("list").s(""); ok(app.db.known_plates.query(|k| l.is_empty() || k.get("list").s("") == l, 100000)) }
+                "list" => { let l = b.get("list").s(""); ok(plates_for(app, &a, app.db.known_plates.query(|k| l.is_empty() || k.get("list").s("") == l, 100000))) }
                 "add" | "update" => need_admin!({
                     let plate = crate::lpr::normalize(&b.get("plate").s(""));
                     if plate.is_empty() { return fail("plate required") }
@@ -699,8 +771,9 @@ fn json_cmd_more(app: &Arc<App>, r: &Request, b: &Json, a: &Auth, cmd: &str) -> 
         "audit" => need_admin!(ok(app.db.audit.query(|x| { let u = b.get("user").s(""); let c = b.get("action").s(""); (u.is_empty() || x.get("user").s("") == u) && (c.is_empty() || x.get("action").s("") == c) && x.get("time").i(0) >= b.get("startdate").i(0) }, b.get("limit").i(1000) as usize))),
         "health" => ok(crate::security::health_report(app)),
         "stats" => { let (s, e) = time_filter(b); let s = if s == 0 { util::now() - 86400 } else { s }; ok(crate::security::stats(app, &b.get("camera").s(""), s, e, b.get("bucket").i(3600))) }
-        "cases" => ok(app.db.cases.query(|c| b.get("state").s("").is_empty() || c.get("state").s("") == b.get("state").s(""), 1000)),
+        "cases" => ok(app.db.cases.query(|c| can_see_case(app, a, c) && (b.get("state").s("").is_empty() || c.get("state").s("") == b.get("state").s("")), 1000)),
         "case" => {
+            if b.get("op").s("get") != "create" && !app.db.cases.get(b.get("id").i(0)).map(|c| can_see_case(app, a, &c)).unwrap_or(false) { return fail("case not found") }
             match b.get("op").s("get").as_str() {
                 "create" => { let id = app.db.cases.insert(Json::obj().with("title", b.get("title").s("Untitled case")).with("description", b.get("description").s("")).with("state", "open").with("owner", a.user.as_str()).with("items", Json::Arr(vec![])).with("notes", Json::Arr(vec![])).with("custody", Json::Arr(vec![])));
                     crate::security::case_log(app, id, &a.user, "create", ""); ok(app.db.cases.get(id)) }
@@ -708,6 +781,7 @@ fn json_cmd_more(app: &Arc<App>, r: &Request, b: &Json, a: &Auth, cmd: &str) -> 
                 "add" | "remove" => { let (id, kind, iid) = (b.get("id").i(0), b.get("kind").s(""), b.get("item").i(0));
                     if !["clip", "alert", "plate", "bookmark"].contains(&kind.as_str()) { return fail("kind must be clip|alert|plate|bookmark") }
                     let add = b.get("op").s("") == "add";
+                    if add && !can_see_case_item(app, a, &kind, iid) { return fail(&format!("{kind} not found")) }
                     let r2 = app.db.cases.update(id, |c| { let mut items: Vec<Json> = c.get("items").arr().iter().filter(|x| !(x.get("kind").s("") == kind && x.get("id").i(0) == iid)).cloned().collect(); if add { items.push(Json::obj().with("kind", kind.as_str()).with("id", iid)); } c.set("items", items); });
                     if add && kind == "clip" { app.db.clips.update(iid, |x| { x.set("protected", true); }); }
                     crate::security::case_log(app, id, &a.user, &b.get("op").s(""), &format!("{kind} #{iid}")); match r2 { Some(_) => ok(app.db.cases.get(id)), None => fail("case not found") } }
@@ -749,17 +823,18 @@ fn json_cmd_more(app: &Arc<App>, r: &Request, b: &Json, a: &Auth, cmd: &str) -> 
         }),
         "recsearch" => {
             let (st, en) = (b.get("start").i(util::now() - 3600), b.get("end").i(util::now()));
-            let cams: Vec<String> = b.get("cameras").arr().iter().map(|x| x.s("")).filter(|c| can_see(&a, c)).collect();
-            let cams = if cams.is_empty() && b.get("cameras").arr().is_empty() { app.cfg().get("cameras").arr().iter().map(|c| c.get("short").s("")).filter(|c| can_see(&a, c)).collect() } else { cams };
-            let clips = crate::recordings::search(app, st, en, &cams);
+            let cams = allowed_cams(app, a, b);
+            // an administrator without any configured cameras can still find recordings of deleted ones
+            let all = a.cams == "*" && b.get("cameras").arr().is_empty();
+            let clips = if cams.is_empty() && !all { vec![] } else { crate::recordings::search(app, st, en, &cams) };
             ok(Json::obj().with("start", st).with("end", en).with("summary", crate::recordings::summary(&clips, st, en)).with("clips", clips))
         }
         "recexport" => {
-            let cams: Vec<String> = b.get("cameras").arr().iter().map(|x| x.s("")).filter(|c| can_see(&a, c)).collect();
-            let cams = if cams.is_empty() { app.cfg().get("cameras").arr().iter().map(|c| c.get("short").s("")).filter(|c| can_see(&a, c)).collect() } else { cams };
+            let cams = allowed_cams(app, a, b);
+            if cams.is_empty() && !(a.cams == "*" && b.get("cameras").arr().is_empty()) { return fail("no recordings in that range") }
             match crate::recordings::export(app, b.get("start").i(0), b.get("end").i(0), cams, &b.get("mode").s("joined"), &a.user) { Ok(j) => ok(j), Err(e) => fail(&e) }
         }
-        "exportjobs" => ok(Json::obj().with("jobs", app.db.clips.query(|c| c.get("type").s("") == "export" && !c.get("range_start").is_null(), 50)).with("keep_hours", app.cfg().get("exports_keep_hours").i(12))),
+        "exportjobs" => ok(Json::obj().with("jobs", app.db.clips.query(|c| c.get("type").s("") == "export" && !c.get("range_start").is_null() && (a.admin || c.get("user").s("") == a.user), 50)).with("keep_hours", app.cfg().get("exports_keep_hours").i(12))),
         "exportcancel" | "exportdelete" if !a.admin && app.db.clips.get(b.get("id").i(-1)).map(|c| c.get("user").s("") != a.user).unwrap_or(true) => fail("only an administrator or the user who made this export can do that"),
         "exportcancel" => { let id = b.get("id").i(-1); if crate::recordings::cancel(id) { ok("cancelling") } else { fail("this export is not running") } }
         "exportdelete" => match crate::recordings::delete(app, b.get("id").i(-1)) { Ok(()) => { app.log(0, "export", &format!("export {} deleted by {}", b.get("id").i(-1), a.user)); ok(Json::Null) } Err(e) => fail(&e) },

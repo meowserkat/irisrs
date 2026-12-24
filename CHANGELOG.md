@@ -5,6 +5,40 @@ Every release lists **Added**, **Changed**, **Fixed** and **Known limitations** 
 
 ---
 
+## 0.0.57
+
+### Security fixes
+- **Session IDs and keys on Windows** came from a time-based generator that isn't meant for security. Session IDs, the camera receiver key and the evidence signing key now come from Windows' secure random source.
+  - **Evidence packages** are signed with a new key (`data/db/evidence-v2.key`). Packages exported before this version can still be verified; the result then shows `signed_with_old_key`. Keep `evidence.key` for that.
+  - **The camera receiver key you already have is kept**, so cameras keep working. If you use the Axis receiver, create a new key in System settings → AI & license plates and paste the new address into the cameras.
+- **Malformed requests could stop IrisRS.** Someone who wasn't logged in could send deeply nested JSON that crashed the program and stopped recording. Nesting is now limited to 64 levels for requests and 200 for files.
+- **Windows service folder.** When the service runs from a folder such as `C:\irisrs`, every Windows user of the computer could usually change its program or settings and so gain full system rights.
+  - Installing the service, or running the setup program, now restricts the IrisRS folder to the service, administrators and the person installing. Other Windows users can no longer open it.
+  - Only folders with `irisrs` in their name are restricted. For any other folder, the installer shows a warning instead.
+  - Setup takes over an old `\irisrs\irisrs.json` only if it belongs to an administrator or the person installing.
+- **Users limited to some cameras:**
+  - A recordings search or export that named only cameras they can't see returned details of every camera's recordings, or exported all of their own cameras. It now returns nothing.
+  - They could open and change every case. They now see only the cases they made and cases whose evidence is all from their cameras, and can only add evidence from their cameras.
+  - The known-plates list and plate pictures now cover only plates read by their cameras, with the counts and times of those reads.
+  - Pictures of a camera whose name starts the same way as one of theirs (`front` and `front_door`) are no longer shown.
+- **Export list:** users who aren't administrators see only their own exports.
+- **Changing a password logs that user out everywhere.** Whoever saves the settings stays logged in.
+- **Camera names and stream addresses in page buttons** are now fully escaped, so text sent by a camera can't run as a script.
+
+### Fixed
+- **Setup didn't keep old settings.** It created an empty settings file before looking for the ones an earlier version used, so an existing `\irisrs\irisrs.json`, or the settings of an already installed service, was ignored. It now looks first.
+- Users limited to some cameras can download their own exports of several cameras.
+
+### Changed
+- The automatic build also builds and tests pull requests on Windows, without publishing them.
+
+### Known limitations
+- Everyone has to log in again after this update.
+- Restricting a folder can't undo changes someone made to it before. If other people use the computer, replace the program files with a fresh download.
+- If recordings are stored in the IrisRS folder, the first install of the service takes longer, because the access of every file is reset.
+- A new install still starts with `admin` / `admin` and shows the red warning until it is changed.
+- Passwords are still stored as plain text in `irisrs.json`.
+
 ## 0.0.56
 
 ### User roles

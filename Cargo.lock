@@ -396,7 +396,7 @@ dependencies = [
 
 [[package]]
 name = "irisrs"
-version = "0.0.56"
+version = "0.0.57"
 dependencies = [
  "p12-keystore",
  "rcgen",

@@ -108,21 +108,30 @@ fn need_admin() -> Result<(), String> {
 }
 
 /// Install (or reinstall) the service: automatic (delayed) start, restart on failure, firewall rule for the web port.
-pub fn install(cfg_path: &std::path::Path, port: i64) -> Result<String, String> {
+pub fn install(cfg_path: &std::path::Path) -> Result<String, String> {
     need_admin()?;
     let exe = std::env::current_exe().map_err(|e| e.to_string())?;
     let mut cfg = std::path::absolute(cfg_path).map_err(|e| e.to_string())?;
     let exists = sc(&["query", NAME]).0;
+    let mut notes = String::new();
     // first install by the setup program on a server that ran IrisRS from a folder before (e.g. D:\irisrs):
     // keep using those settings instead of starting empty
     if !exists && !cfg.is_file() {
-        if let Some(old) = ('C'..='Z').map(|d| std::path::PathBuf::from(format!("{d}:\\irisrs\\irisrs.json"))).find(|p| p.is_file()) { cfg = old; }
+        if let Some(old) = ('C'..='Z').map(|d| std::path::PathBuf::from(format!("{d}:\\irisrs\\irisrs.json"))).find(|p| p.is_file()) {
+            // settings can name programs to run, and the service runs with full system rights: only
+            // take them over from a file that an administrator or the person installing made
+            if owned_by_installer(&old) { cfg = old; }
+            else { notes += &format!("\nFound {} but did not use it, because it belongs to another Windows user. To use it anyway: irisrs.exe --install-service \"{}\"", old.display(), old.display()); }
+        }
     }
     if exists {
         // upgrade: keep using the settings file the existing service uses (cameras, users, database stay)
         if let Some(old) = existing_config() { if old.is_file() && old != cfg && !cfg.is_file() { cfg = old; } }
         stop_and_wait();
     }
+    // the service runs with full system rights: no other Windows user may change its program or settings
+    for d in service_folders(&exe, &cfg) { if let Err(e) = lock_folder(&d) { notes += &format!("\nWARNING: {e}"); } }
+    let port = crate::config::load(&cfg).get("web").get("port").i(8081);
     let bin = format!("\"{}\" --service --config \"{}\"", exe.display(), cfg.display());
     if exists {
         // change the existing service in place (deleting and re-creating fails while anything still has it open)
@@ -148,8 +157,69 @@ pub fn install(cfg_path: &std::path::Path, port: i64) -> Result<String, String> 
     let _ = std::process::Command::new("netsh").args(["advfirewall", "firewall", "add", "rule", "name=IrisRS", "dir=in", "action=allow", &format!("program={}", exe.display()), "enable=yes"]).output();
     let (mut started, mut out) = (false, String::new());
     for _ in 0..3 { (started, out) = sc(&["start", NAME]); if started || out.contains("1056") { started = true; break } std::thread::sleep(std::time::Duration::from_secs(3)); } // 1056 = already running
-    Ok(format!("Service \"{NAME}\" installed: starts automatically with Windows and restarts if it stops unexpectedly.\nProgram: {}\nSettings: {}\n{}\nWeb interface: http://localhost:{port}/",
+    Ok(format!("Service \"{NAME}\" installed: starts automatically with Windows and restarts if it stops unexpectedly.\nProgram: {}\nSettings: {}\n{}\nWeb interface: http://localhost:{port}/{notes}",
         exe.display(), cfg.display(), if started { "The service is running.".to_string() } else { format!("The service did not start: {out}") }))
+}
+
+/// Folders whose contents decide what the service runs: the program's (the whole IrisRS folder when
+/// it was built there) and the settings file's.
+fn service_folders(exe: &std::path::Path, cfg: &std::path::Path) -> Vec<std::path::PathBuf> {
+    let mut v = vec![];
+    if let Some(d) = exe.parent() {
+        let root = d.parent().and_then(|p| p.parent()).filter(|r| r.join("Cargo.toml").is_file());
+        v.push(root.unwrap_or(d).to_path_buf());
+    }
+    if let Some(d) = cfg.parent() { if !v.iter().any(|x| d.starts_with(x)) { v.push(d.to_path_buf()); } }
+    v
+}
+
+/// Is this a folder of IrisRS's own ("irisrs" in its name)? Only those are locked: taking everyone
+/// else's access to, say, a drive or a shared folder would break other things.
+fn is_own_folder(dir: &std::path::Path) -> bool { dir.parent().is_some() && dir.file_name().map(|n| n.to_string_lossy().to_lowercase().contains("irisrs")).unwrap_or(false) }
+
+/// Under one of these environment folders (Program Files, ProgramData)?
+fn under_env(dir: &std::path::Path, vars: &[&str]) -> bool {
+    let low = |p: &std::path::Path| std::path::PathBuf::from(p.to_string_lossy().to_lowercase());
+    vars.iter().filter_map(std::env::var_os).any(|v| !v.is_empty() && low(dir).starts_with(low(std::path::Path::new(&v))))
+}
+
+/// SID of the Windows user running this.
+fn my_sid() -> Option<String> {
+    let o = std::process::Command::new("whoami").args(["/user", "/fo", "csv", "/nh"]).output().ok()?;
+    let t = String::from_utf8_lossy(&o.stdout).to_string();
+    t.trim().rsplit(',').next().map(|s| s.trim().trim_matches('"').to_string()).filter(|s| s.starts_with("S-1-"))
+}
+
+const SYSTEM: &str = "S-1-5-18";
+const ADMINS: &str = "S-1-5-32-544";
+
+/// Let only the service (Local System), administrators and the person installing change (or read:
+/// the settings hold passwords) this folder. New folders on a drive can be changed by every user
+/// of the computer by default.
+fn lock_folder(dir: &std::path::Path) -> Result<(), String> {
+    if under_env(dir, &["ProgramFiles", "ProgramW6432", "ProgramFiles(x86)"]) { return Ok(()) } // Windows protects these
+    if !is_own_folder(dir) { return Err(format!("other Windows users may be able to change {}, which the service runs from. Move IrisRS to its own folder, such as C:\\irisrs, and install the service again.", dir.display())) }
+    std::fs::create_dir_all(dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
+    let icacls = |args: &[&str]| std::process::Command::new("icacls").arg(dir).args(args).output();
+    // take over files other users made there, and drop permissions set on single files
+    let _ = icacls(&["/setowner", &format!("*{ADMINS}"), "/T", "/C", "/L", "/Q"]);
+    let _ = icacls(&["/reset", "/T", "/C", "/L", "/Q"]);
+    let mut grants = vec![format!("*{SYSTEM}:(OI)(CI)F"), format!("*{ADMINS}:(OI)(CI)F")];
+    // in a folder like C:\irisrs the person installing keeps their access, to build or unzip updates there
+    if !under_env(dir, &["ProgramData"]) { if let Some(me) = my_sid().filter(|s| s != SYSTEM) { grants.push(format!("*{me}:(OI)(CI)M")); } }
+    let mut a = vec!["/inheritance:r", "/grant:r"]; a.extend(grants.iter().map(|s| s.as_str())); a.push("/Q");
+    match icacls(&a) {
+        Ok(o) if o.status.success() => Ok(()),
+        Ok(o) => Err(format!("could not restrict access to {}: {}", dir.display(), String::from_utf8_lossy(&o.stderr).trim())),
+        Err(e) => Err(format!("could not restrict access to {}: {e}", dir.display())),
+    }
+}
+
+/// Does this file belong to an administrator, Windows itself or the person installing?
+fn owned_by_installer(p: &std::path::Path) -> bool {
+    let o = std::process::Command::new("powershell").args(["-NoProfile", "-NonInteractive", "-Command", "(Get-Acl -LiteralPath $env:IRISRS_FILE).GetOwner([System.Security.Principal.SecurityIdentifier]).Value"]).env("IRISRS_FILE", p).output();
+    let owner = o.map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string()).unwrap_or_default();
+    owner == SYSTEM || owner == ADMINS || (!owner.is_empty() && my_sid().as_deref() == Some(owner.as_str()))
 }
 
 /// Settings file of the installed service (from its "--config" argument), if any.
@@ -188,4 +258,23 @@ pub fn state() -> String {
     let (ok, out) = sc(&["query", NAME]);
     if !ok { return String::new() }
     if out.contains("RUNNING") { "running".into() } else if out.contains("STOPPED") { "stopped".into() } else { "pending".into() }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::Path;
+    #[test]
+    fn only_own_folders_are_locked() {
+        assert!(is_own_folder(Path::new("/irisrs")));
+        assert!(is_own_folder(Path::new("/data/IrisRS-Portable")));
+        assert!(!is_own_folder(Path::new("/")));
+        assert!(!is_own_folder(Path::new("/shared")));
+    }
+    #[test]
+    fn folders_of_the_service() {
+        // settings inside the program's folder: one folder; elsewhere: both
+        assert_eq!(service_folders(Path::new("/irisrs/irisrs.exe"), Path::new("/irisrs/irisrs.json")), vec![Path::new("/irisrs").to_path_buf()]);
+        assert_eq!(service_folders(Path::new("/pf/IrisRS/irisrs.exe"), Path::new("/irisrs/irisrs.json")).len(), 2);
+    }
 }

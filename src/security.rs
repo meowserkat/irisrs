@@ -122,13 +122,20 @@ pub fn case_log(app: &App, case_id: i64, user: &str, action: &str, detail: &str)
     });
 }
 
-fn server_key(app: &App) -> Vec<u8> {
-    let p = app.db.dir.join("evidence.key");
-    if let Ok(k) = std::fs::read(&p) { if k.len() >= 32 { return k } }
+/// Key that signs evidence packages. Keys made before 0.0.57 (evidence.key) did not come from a
+/// secure random source on Windows, so they are only used to check packages signed back then.
+fn server_key(app: &App) -> Result<Vec<u8>, String> {
+    let p = app.db.dir.join("evidence-v2.key");
+    match std::fs::read(&p) {
+        Ok(k) if k.len() >= 32 => return Ok(k),
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(format!("cannot read the evidence key: {e}")),
+        _ => {}
+    }
     let k: Vec<u8> = util::rand_hex(64).into_bytes();
-    let _ = std::fs::write(&p, &k);
-    k
+    std::fs::write(&p, &k).map_err(|e| format!("cannot save the evidence key: {e}"))?;
+    Ok(k)
 }
+fn old_server_key(app: &App) -> Option<Vec<u8>> { std::fs::read(app.db.dir.join("evidence.key")).ok().filter(|k| k.len() >= 32) }
 
 /// Export a case to a folder: copies media, writes manifest.json with SHA-256 of each file and an
 /// HMAC-SHA256 signature over the manifest (tamper evidence), optional privacy blur on video.
@@ -166,7 +173,7 @@ pub fn export_case(app: &App, case_id: i64, user: &str, blur: bool) -> Result<Js
     let manifest = Json::obj().with("system", app.cfg().get("system_name").s("")).with("software", format!("IrisRS {}", crate::VERSION))
         .with("case", case.clone()).with("exported_by", user).with("exported_at", util::fmt_time(util::now())).with("privacy_blur", blur).with("files", files);
     let body = manifest.dump();
-    let sig = util::hex(&util::hmac_sha256(&server_key(app), body.as_bytes()));
+    let sig = util::hex(&util::hmac_sha256(&server_key(app)?, body.as_bytes()));
     std::fs::write(dir.join("manifest.json"), &body).map_err(|e| e.to_string())?;
     std::fs::write(dir.join("manifest.sig"), &sig).map_err(|e| e.to_string())?;
     std::fs::write(dir.join("README.txt"), format!("Evidence package for case #{case_id} \"{}\".\nmanifest.json lists every file with its SHA-256 hash.\nmanifest.sig is an HMAC-SHA256 signature by the exporting IrisRS server; verify with the 'verify' command.\n", case.get("title").s(""))).ok();
@@ -179,7 +186,10 @@ pub fn verify_package(app: &App, folder: &str) -> Json {
     let dir = PathBuf::from(folder);
     let body = std::fs::read_to_string(dir.join("manifest.json")).unwrap_or_default();
     let sig = std::fs::read_to_string(dir.join("manifest.sig")).unwrap_or_default();
-    let sig_ok = !body.is_empty() && util::hex(&util::hmac_sha256(&server_key(app), body.as_bytes())) == sig.trim();
+    let signed_by = |k: Vec<u8>| !body.is_empty() && util::hex(&util::hmac_sha256(&k, body.as_bytes())) == sig.trim();
+    let new_ok = server_key(app).map(signed_by).unwrap_or(false);
+    let old_ok = !new_ok && old_server_key(app).map(signed_by).unwrap_or(false);
+    let sig_ok = new_ok || old_ok;
     let m = Json::parse(&body).unwrap_or_default();
     let mut bad = vec![];
     for f in m.get("files").arr() {
@@ -187,7 +197,7 @@ pub fn verify_package(app: &App, folder: &str) -> Json {
         let ok = std::fs::read(dir.join(f.get("file").s(""))).map(|d| util::hex(&util::sha256(&d)) == f.get("sha256").s("")).unwrap_or(false);
         if !ok { bad.push(f.get("file").s("")); }
     }
-    Json::obj().with("signature_valid", sig_ok).with("files_checked", m.get("files").arr().len()).with("tampered_or_missing", bad.clone()).with("authentic", sig_ok && bad.is_empty())
+    Json::obj().with("signature_valid", sig_ok).with("signed_with_old_key", old_ok).with("files_checked", m.get("files").arr().len()).with("tampered_or_missing", bad.clone()).with("authentic", sig_ok && bad.is_empty())
 }
 
 // ---------------------------------------------------------------- privacy masking

@@ -78,8 +78,8 @@ fn cfg_path_of(args: &[String]) -> PathBuf {
 fn run(args: Vec<String>) {
     let svc = |r: Result<String, String>| { match r { Ok(m) => println!("{m}"), Err(e) => { eprintln!("{e}"); std::process::exit(1) } } };
     if args.iter().any(|a| a == "--install-service") {
-        let p = cfg_path_of(&args); let c = config::load(&p);
-        return svc(winsvc::install(&p, c.get("web").get("port").i(8081)));
+        // don't create the settings file here: install() first looks for the ones an earlier version used
+        return svc(winsvc::install(&cfg_path_of(&args)));
     }
     if args.iter().any(|a| a == "--uninstall-service") { return svc(winsvc::uninstall()) }
     if args.iter().any(|a| a == "--start-service") { return svc(winsvc::control("start")) }

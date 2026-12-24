@@ -91,6 +91,8 @@ It runs only while its window is open. Only one copy of IrisRS runs at a time.
 
 - Change the default **admin / admin** login straight away, and give other people their own users
   (each with a role, and optionally limited to some cameras or to your local network).
+- If you install the service from your own folder, use one with `irisrs` in its name, such as `C:\irisrs`. Installing
+  the service then blocks other Windows users from opening or changing it.
 - Ten wrong passwords from one address block that address for 10 minutes.
 - The web interface uses HTTPS. To get rid of the browser warning, upload a certificate for the server's name
   in System settings → General → HTTPS.
@@ -108,7 +110,7 @@ target\release\irisrs.exe
 ```
 
 ffmpeg must be next to `irisrs.exe`, on the PATH, or downloaded with `irisrs --install-ffmpeg`.
-Every push to the `add-irisrs` or `main` branch builds, tests and publishes the installer automatically
+Pull requests are built and tested on Windows. Every push to the `add-irisrs` or `main` branch builds, tests and publishes the installer automatically
 (`.github/workflows/irisrs-windows.yml`).
 
 Command line (administrator): `irisrs.exe --install-service [irisrs.json]`, `--uninstall-service`,

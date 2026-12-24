@@ -122,10 +122,10 @@ fn parse_body(r: &Request) -> (Option<Json>, Vec<Vec<u8>>) {
             let mut data = &part[he + 4..];
             if data.ends_with(b"\r\n") { data = &data[..data.len() - 2]; }
             if head.contains("image/") || data.starts_with(&[0xFF, 0xD8]) { images.push(data.to_vec()); }
-            else if json.is_none() { if let Some(j) = Json::parse(String::from_utf8_lossy(data).trim()) .ok() { if matches!(j, Json::Obj(_)) { json = Some(j) } } }
+            else if json.is_none() { if let Some(j) = Json::parse_request(String::from_utf8_lossy(data).trim()) .ok() { if matches!(j, Json::Obj(_)) { json = Some(j) } } }
         }
     } else {
-        json = Json::parse(String::from_utf8_lossy(&r.body).trim()).ok().filter(|j| matches!(j, Json::Obj(_)));
+        json = Json::parse_request(String::from_utf8_lossy(&r.body).trim()).ok().filter(|j| matches!(j, Json::Obj(_)));
     }
     if let Some(j) = &json {
         for k in ["imageArray", "ImageArray"] {
@@ -172,7 +172,7 @@ pub fn handle_event(app: &std::sync::Arc<App>, r: &Request) -> Response {
     if token.is_empty() || !(r.q("key") == Some(token.as_str()) || hdr == token) { bump("rejected"); note("last_error", Json::from(format!("camera event with wrong or missing key from {}", r.peer))); return reply(401, "wrong or missing key") }
     // parameters may come in the URL (Axis "Send notification through HTTP"), as a form, or as JSON
     let body = String::from_utf8_lossy(&r.body).to_string();
-    let jb = Json::parse(body.trim()).ok().unwrap_or(Json::Null);
+    let jb = Json::parse_request(body.trim()).ok().unwrap_or(Json::Null);
     let is_form = r.header("content-type").map(|c| c.to_ascii_lowercase().contains("x-www-form-urlencoded")).unwrap_or(false);
     let form: Vec<(String, String)> = if jb.is_null() && is_form { body.split('&').filter_map(|kv| kv.split_once('=').map(|(k, v)| (k.to_string(), util::url_decode(v)))).collect() } else { vec![] };
     let p = |k: &str| r.q(k).map(|s| s.to_string()).or_else(|| form.iter().find(|x| x.0 == k).map(|x| x.1.clone())).or_else(|| { let v = jb.get(k).s(""); if v.is_empty() { None } else { Some(v) } }).unwrap_or_default();

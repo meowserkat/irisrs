@@ -44,7 +44,7 @@ impl CamState {
     pub fn send(&self, c: CamCmd) -> bool { self.tx.lock().unwrap().as_ref().map(|t| t.send(c).is_ok()).unwrap_or(false) }
 }
 
-pub struct Session { pub user: String, pub admin: bool, pub last: i64, pub challenge: bool }
+pub struct Session { pub user: String, pub admin: bool, pub last: i64, pub challenge: bool, pub pw: [u8; 32] }
 
 /// The settings, shared copy-on-write: reading takes a cheap reference to the current version
 /// instead of copying the whole configuration (cameras, users, layouts…) on every call, which

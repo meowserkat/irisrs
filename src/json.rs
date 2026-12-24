@@ -43,8 +43,13 @@ impl Json {
     pub fn is_null(&self) -> bool { matches!(self, Json::Null) }
     pub fn keys(&self) -> Vec<String> { if let Json::Obj(m) = self { m.keys().cloned().collect() } else { vec![] } }
 
-    pub fn parse(s: &str) -> Result<Json, String> {
-        let mut p = P { b: s.as_bytes(), i: 0 };
+    /// Parse JSON from files and other servers (up to 200 levels of nesting).
+    pub fn parse(s: &str) -> Result<Json, String> { Self::parse_depth(s, 200) }
+    /// Parse JSON sent to the web server. The limit is lower than for files, so anything accepted
+    /// here and stored inside a database row can always be read back.
+    pub fn parse_request(s: &str) -> Result<Json, String> { Self::parse_depth(s, 64) }
+    fn parse_depth(s: &str, max: usize) -> Result<Json, String> {
+        let mut p = P { b: s.as_bytes(), i: 0, left: max };
         p.ws();
         let v = p.val()?;
         p.ws();
@@ -92,7 +97,9 @@ fn esc(o: &mut String, s: &str) {
     o.push('"');
 }
 
-struct P<'a> { b: &'a [u8], i: usize }
+/// `left`: how many more levels of [ and { may be opened. Each level uses stack space, so without a
+/// limit a short text of nothing but brackets would overflow the stack and end the whole program.
+struct P<'a> { b: &'a [u8], i: usize, left: usize }
 impl<'a> P<'a> {
     fn ws(&mut self) { while self.i < self.b.len() && (self.b[self.i] as char).is_ascii_whitespace() { self.i += 1 } }
     fn peek(&self) -> u8 { *self.b.get(self.i).unwrap_or(&0) }
@@ -100,6 +107,14 @@ impl<'a> P<'a> {
         if self.b[self.i..].starts_with(l.as_bytes()) { self.i += l.len(); Ok(v) } else { Err(format!("bad literal at {}", self.i)) }
     }
     fn val(&mut self) -> Result<Json, String> {
+        if !matches!(self.peek(), b'[' | b'{') { return self.val_inner() }
+        if self.left == 0 { return Err(format!("nested too deeply at {}", self.i)) }
+        self.left -= 1;
+        let v = self.val_inner();
+        self.left += 1;
+        v
+    }
+    fn val_inner(&mut self) -> Result<Json, String> {
         match self.peek() {
             b'n' => self.lit("null", Json::Null), b't' => self.lit("true", Json::Bool(true)), b'f' => self.lit("false", Json::Bool(false)),
             b'"' => Ok(Json::Str(self.string()?)),
@@ -181,5 +196,22 @@ mod tests {
         assert_eq!(v.get("a").arr()[1].f(0.0), 2.5);
         assert_eq!(Json::parse(&v.dump()).unwrap(), v);
         assert_eq!(v.get("a").arr()[2].s(""), "x\né");
+    }
+}
+
+#[cfg(test)]
+mod depth_tests {
+    use super::Json;
+    #[test]
+    fn nesting_is_limited() {
+        let nest = |n: usize| format!("{}{}", "[".repeat(n), "]".repeat(n));
+        assert!(Json::parse(&nest(200)).is_ok());
+        assert!(Json::parse(&nest(201)).is_err());
+        assert!(Json::parse_request(&nest(64)).is_ok());
+        assert!(Json::parse_request(&nest(65)).is_err());
+        assert!(Json::parse(&"[".repeat(1_000_000)).is_err());
+        assert!(Json::parse(&"{\"a\":".repeat(1_000_000)).is_err());
+        // the limit is on depth, not on the number of lists
+        assert!(Json::parse_request(&format!("[{}[]]", "[],".repeat(1000))).is_ok());
     }
 }
