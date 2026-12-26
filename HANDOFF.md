@@ -40,7 +40,7 @@ User guide and settings: [README.md](README.md). Every change since 0.0.1: [CHAN
 
 **Careful**
 - Any push to `main` that touches `irisrs/` republishes the current version, even for a documentation change such as this file.
-- Pushing to `add-irisrs` also publishes. That branch is still at 0.0.56, so a push there would replace the 0.0.57 download with older code. Start new branches from `main`.
+- `main` no longer publishes for `add-irisrs`, but that old branch (0.0.56) has its own copy of the workflow. Until it is deleted, a push there would still replace the 0.0.57 download with older code. Start new branches from `main`.
 - `irisrs.zip` (built by `package.sh`) was the delivery format up to 0.0.50. The installer and portable zip replaced it from 0.0.51, though the project instructions still describe the old zip.
 
 ## Next steps
@@ -48,7 +48,7 @@ User guide and settings: [README.md](README.md). Every change since 0.0.1: [CHAN
 **Do first**
 1. Update the server to 0.0.57, log in again and change `admin`/`admin` if it is still set. If cameras use the Axis receiver, create a new key and paste the new addresses into them.
 2. On the real server, check recording, playback, each role and one Axis detection rule, then search "person".
-3. Stop `add-irisrs` from publishing: remove it from `irisrs-windows.yml`, or delete the branch. `irisrs-vendor.yml` also runs from it.
+3. Delete the `add-irisrs` branch on GitHub. Everything in it is already in `main`, and both workflows on `main` have stopped using it. `irisrs-vendor.yml` is now run by hand from the Actions tab.
 
 **Known gaps**
 - New installs start with `admin`/`admin`; only a warning asks for a change.
@@ -72,7 +72,7 @@ Paths are relative to the repository root. Everything was created here except th
 | `.gitignore` | Shared, modified: added `irisrs/vendor/` |
 | `.github/workflows/irisrs-windows.yml` | Windows build, install tests and release |
 | `.github/workflows/irisrs-vendor.yml` | Stores crate sources on the `irisrs-vendor` branch |
-| `irisrs/HANDOFF.md` | This file (new, not in GitHub yet) |
+| `irisrs/HANDOFF.md` | This file |
 | `irisrs/README.md`, `irisrs/CHANGELOG.md` | User guide, release notes |
 | `irisrs/Cargo.toml`, `irisrs/Cargo.lock`, `irisrs/.cargo/config.toml`, `irisrs/.gitignore` | Build settings |
 | `irisrs/build.cmd`, `irisrs/make-portable.cmd`, `irisrs/package.sh` | Build and packaging helpers |
