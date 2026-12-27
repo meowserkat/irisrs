@@ -173,9 +173,11 @@ fn run_export(app: &App, id: i64, start: i64, end: i64, clips: &[Json], mode: &s
             outputs.push((out, rel));
         }
     }
+    app.db.clips.update(id, |c| { c.set("progress", "calculating SHA-256"); });
     for (p, rel) in &outputs {
+        if cancel.load(Ordering::Relaxed) { return Err("cancelled".into()) }
         let len = std::fs::metadata(p).map(|m| m.len()).unwrap_or(0);
-        let hash = if len <= 512 << 20 { std::fs::read(p).map(|d| util::hex(&util::sha256(&d))).unwrap_or_default() } else { String::new() };
+        let hash = std::fs::File::open(p).and_then(util::sha256_read).map(|h| util::hex(&h)).map_err(|e| format!("{}: {e}", p.display()))?;
         manifest += &format!("{},{},{},{},{},{}\n", rel.split(['/', '_']).next().unwrap_or(""), rel, util::fmt_time(start), util::fmt_time(end), len, hash);
     }
     let mf = dir.join("manifest.csv");
