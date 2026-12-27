@@ -49,13 +49,21 @@ pub fn input_args(url: &str) -> Vec<String> {
 
 struct Rec { child: Child, clip_id: i64, start: i64, path: PathBuf, err: Arc<std::sync::Mutex<String>> }
 
+/// A file name that isn't taken: when the clocks go back, the same local time comes twice.
+fn free_name(dir: &std::path::Path, stem: &str, ext: &str) -> String {
+    let mut name = format!("{stem}.{ext}"); let mut n = 2;
+    while dir.join(&name).exists() { name = format!("{stem}_{n}.{ext}"); n += 1; }
+    name
+}
+
 fn start_rec(app: &App, cfg: &Json, reason: &str, use_sub: bool) -> Option<Rec> {
     let short = cfg.get("short").s("cam");
     let r = cfg.get("record");
     let folder = r.get("folder").s("new");
     let start = util::now();
-    let file = format!("{}_{}.mp4", short, util::fmt_stamp(start));
-    let path = app.cam_dir(&folder, &short, start).join(&file);
+    let dir = app.cam_dir(&folder, &short, start);
+    let file = free_name(&dir, &format!("{}_{}", short, util::fmt_stamp(start)), "mp4");
+    let path = dir.join(&file);
     let (main, sub) = stream_urls(cfg);
     let url = if use_sub { sub } else { main };
     let mut args: Vec<String> = ["-hide_banner", "-loglevel", "error", "-y"].map(String::from).to_vec();
@@ -370,8 +378,9 @@ fn rec_tick(app: &Arc<App>, st: &CamState, cfg: &Json, short: &str, rs: &mut Rec
 
 fn snapshot(app: &App, short: &str) {
     if let Some(j) = latest_jpeg(app, short) {
-        let file = format!("{}_{}.jpg", short, util::fmt_stamp(util::now()));
-        let p = app.cam_dir("alerts", short, util::now()).join(&file);
+        let dir = app.cam_dir("alerts", short, util::now());
+        let file = free_name(&dir, &format!("{}_{}", short, util::fmt_stamp(util::now())), "jpg");
+        let p = dir.join(&file);
         let _ = std::fs::write(&p, &j);
         app.db.clips.insert(Json::obj().with("camera", short).with("file", file.as_str()).with("path", p.to_string_lossy().to_string()).with("folder", "alerts").with("type", "snapshot").with("size", j.len()));
     }
@@ -410,6 +419,7 @@ pub fn ai_pass(app: &Arc<App>, st: &Arc<CamState>, cfg: &Json, alert_id: i64, n:
     let mut best: std::collections::BTreeMap<String, f64> = Default::default();
     let mut best_img: Option<(f64, Vec<u8>)> = None;
     let mut plates_seen: Vec<String> = vec![];
+    let mut answered = false; // did the AI analyse at least one picture?
     for i in 0..n {
         if i > 0 { std::thread::sleep(Duration::from_millis(interval)); }
         let Some(jpeg) = latest_jpeg(app, &short) else { continue };
@@ -417,7 +427,7 @@ pub fn ai_pass(app: &Arc<App>, st: &Arc<CamState>, cfg: &Json, alert_id: i64, n:
         if std::fs::write(&tmp, &jpeg).is_err() { continue }
         let res = crate::ai::analyze(app, &tmp, ai.get("objects").b(true), ai.get("lpr").b(false), ai.get("lpr_whole_image").b(false));
         let _ = std::fs::remove_file(&tmp);
-        if !res.error.is_empty() { app.log(1, &short, &format!("AI: {}", res.error)); }
+        if !res.error.is_empty() { app.log(1, &short, &format!("AI: {}", res.error)); } else { answered = true; }
         if res.objects.is_empty() && res.plates.is_empty() { continue }
         let img = app.db.save_thumb(&jpeg, &format!("obj_{short}"));
         let top = res.objects.iter().map(|o| o.confidence).fold(0.0, f64::max);
@@ -448,7 +458,10 @@ pub fn ai_pass(app: &Arc<App>, st: &Arc<CamState>, cfg: &Json, alert_id: i64, n:
         best.iter().any(|(k, c)| (*k == lab || (lab == "vehicle" && crate::ai::is_vehicle(k))) && *c >= mc)
     }));
     let cancelled = !cancel.is_empty() && has(&cancel);
-    let confirmed = !cancelled && if confirm.is_empty() { !best.is_empty() } else { has(&confirm) };
+    // no answer is not "nothing found": without the AI, motion counts as an alert, as it does with AI off
+    let unavailable = !answered && best.is_empty() && plates_seen.is_empty();
+    if unavailable { memo = "AI unavailable".into(); }
+    let confirmed = unavailable || !cancelled && if confirm.is_empty() { !best.is_empty() } else { has(&confirm) };
     let img = best_img.map(|b| app.db.save_thumb(&b.1, &format!("alert_{short}")));
     let a = app.db.alerts.update(alert_id, |a| { a.set("memo", memo.as_str()); a.set("confirmed", confirmed); a.set("cancelled", !confirmed); if let Some(i) = &img { a.set("image", i.as_str()); } });
     if confirmed {
@@ -461,6 +474,29 @@ pub fn ai_pass(app: &Arc<App>, st: &Arc<CamState>, cfg: &Json, alert_id: i64, n:
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test] fn names_are_never_reused() {
+        let (app, d) = App::for_test();
+        assert_eq!(free_name(&d, "cam_2026-11-01_01-00-00", "mp4"), "cam_2026-11-01_01-00-00.mp4");
+        for f in ["cam_2026-11-01_01-00-00.mp4", "cam_2026-11-01_01-00-00_2.mp4"] { std::fs::write(d.join(f), b"x").unwrap(); }
+        assert_eq!(free_name(&d, "cam_2026-11-01_01-00-00", "mp4"), "cam_2026-11-01_01-00-00_3.mp4");
+        drop(app); let _ = std::fs::remove_dir_all(d);
+    }
+    #[test] fn alert_survives_a_failing_ai() {
+        let (app, d) = App::for_test();
+        let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+        { let mut c = app.cfg.write().unwrap(); let mut ai = c.get("ai").clone(); ai.set("provider", "codeproject"); ai.set("url", format!("http://127.0.0.1:{port}")); c.set("ai", ai); }
+        std::fs::create_dir_all(app.live_dir()).unwrap(); std::fs::write(app.live_dir().join("x.jpg"), [0xFFu8; 500]).unwrap();
+        let st = Arc::new(CamState::new("x")); let cam = Json::parse(r#"{"short":"x","ai":{"enabled":true}}"#).unwrap();
+        let run = || { let id = app.db.alerts.insert(Json::obj().with("camera", "x")); ai_pass(&app, &st, &cam, id, 1); let a = app.db.alerts.get(id).unwrap(); (a.get("confirmed").b(false), a.get("memo").s("")) };
+        assert_eq!(run(), (true, "AI unavailable".into())); // nothing listens on the port
+        let code = Arc::new(std::sync::atomic::AtomicU16::new(500)); let c2 = code.clone();
+        std::thread::spawn(move || crate::http::serve(&format!("127.0.0.1:{port}"), Arc::new(move |_| crate::http::Response::new(c2.load(Ordering::Relaxed), "application/json", r#"{"success":true,"predictions":[]}"#))));
+        for _ in 0..50 { if std::net::TcpStream::connect(("127.0.0.1", port)).is_ok() { break } std::thread::sleep(Duration::from_millis(50)); }
+        assert_eq!(run(), (true, "AI unavailable".into())); // error answer
+        code.store(200, Ordering::Relaxed);
+        assert_eq!(run(), (false, String::new())); // a real "nothing found" still cancels
+        drop(app); let _ = std::fs::remove_dir_all(d);
+    }
     #[test] fn axis_urls() {
         let c = Json::parse(r#"{"type":"axis","host":"10.0.0.5","user":"root","pass":"p@ss"}"#).unwrap();
         let (m, s) = stream_urls(&c);

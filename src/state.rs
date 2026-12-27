@@ -145,3 +145,16 @@ pub fn find_ffmpeg(configured: &str) -> String {
 pub fn ffmpeg_works(path: &str) -> bool {
     std::process::Command::new(path).arg("-version").stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).status().map(|s| s.success()).unwrap_or(false)
 }
+
+#[cfg(test)]
+impl App {
+    /// An App with default settings that keeps everything in its own temporary folder.
+    pub fn for_test() -> (Arc<App>, PathBuf) {
+        let d = std::env::temp_dir().join(format!("irisrs_apptest_{}", util::rand_hex(6)));
+        std::fs::create_dir_all(&d).unwrap();
+        let mut cfg = Json::parse(crate::config::DEFAULT).unwrap(); crate::config::migrate(&mut cfg);
+        cfg.set("recordings_root", d.join("rec").to_string_lossy().to_string());
+        (Arc::new(App { cfg: CfgCell::new(cfg), cfg_path: d.join("irisrs.json"), db: Db::open(d.join("db")), data: d.clone(), cams: Default::default(), sessions: Default::default(),
+            client: Client { curl: "curl".into() }, started: util::now(), hold_profile: 0.into() }), d)
+    }
+}

@@ -373,7 +373,7 @@ fn route_more(app: &Arc<App>, r: Request, auth: &Auth, seg: &[&str]) -> Response
             if r.method == "POST" {
                 match Json::parse_request(&String::from_utf8_lossy(&r.body)) {
                     Ok(c) if c.get("users").arr().iter().all(|u| role_of(u) != Role::Admin) => Response::new(400, "text/plain", "at least one user must have the Administrator role"),
-                    Ok(mut c) if c.get("cameras").arr().iter().all(|c| !c.get("short").s("").is_empty()) => { crate::config::restore(&mut c, &app.cfg()); crate::config::backup(&app.cfg_path, &app.cfg(), "pre-edit"); *app.cfg.write().unwrap() = c; app.save_cfg(); keep_own_session(app, &r, &auth.user); crate::sync_cameras(app); app.log(0, "config", &format!("configuration updated by {}", auth.user)); Response::text("saved") }
+                    Ok(mut c) if c.get("cameras").arr().iter().all(|c| !c.get("short").s("").is_empty()) => { crate::config::restore(&mut c, &app.cfg()); if let Err(e) = crate::config::check_passwords(&c) { return Response::new(400, "text/plain", e) } crate::config::backup(&app.cfg_path, &app.cfg(), "pre-edit"); *app.cfg.write().unwrap() = c; app.save_cfg(); keep_own_session(app, &r, &auth.user); crate::sync_cameras(app); app.log(0, "config", &format!("configuration updated by {}", auth.user)); Response::text("saved") }
                     Ok(_) => Response::new(400, "text/plain", "every camera needs a short name"),
                     Err(e) => Response::new(400, "text/plain", format!("invalid JSON: {e}")),
                 }
@@ -596,7 +596,7 @@ pub fn json_cmd(app: &Arc<App>, r: &Request, b: &Json) -> Json {
     macro_rules! need_admin { ($e:expr) => { if a.admin { $e } else { fail("admin required") } } }
     const READ_ONLY: &[&str] = &["svcstatus", "timestatus", "soundlist", "rtmpstatus", "recdays", "fsbrowse", "campresets", "presetfill", "camget", "recsearch", "exportjobs", "timeline", "layouts", "status", "camlist", "alertlist", "cliplist", "objects", "plates", "log", "dbreport", "alarmlist", "health", "stats", "audit", "bookmarks", "cases"];
     if !READ_ONLY.contains(&cmd.as_str()) || (cmd == "status" && (!b.get("signal").is_null() || !b.get("profile").is_null())) || cmd == "search" {
-        let mut d = b.clone(); if let Json::Obj(m) = &mut d { m.remove("session"); m.remove("response"); m.remove("pw"); m.remove("pass"); } crate::config::redact(&mut d);
+        let mut d = b.clone(); if let Json::Obj(m) = &mut d { m.remove("session"); m.remove("response"); for k in ["pw", "pass", "key", "cert", "pfx", "data"] { m.remove(k); } } crate::config::redact(&mut d);
         crate::security::audit(app, &a.user, &r.peer, &cmd, &d);
     }
     if a.role < cmd_role(&cmd, b) { return fail("your user role does not allow this") }
@@ -1263,4 +1263,20 @@ fn axis_time(app: &App, short: &str) -> Json {
         Err(e) => return fail(&util::mask_creds(&e)),
     } }
     fail(&format!("camera did not accept the NTP setting ({last}) — set it by hand: camera web page → System → Date and time → NTP server {me}"))
+}
+
+#[cfg(test)]
+mod audit_tests {
+    use super::*;
+    #[test] fn audit_log_has_no_keys_and_stays_small() {
+        let (app, d) = App::for_test();
+        let req = Request { method: "POST".into(), path: "/json".into(), query: [("user".to_string(), "admin".to_string()), ("pw".to_string(), "admin".to_string())].into(), headers: Default::default(), body: vec![], peer: "10.0.0.9:5".into(), tls: true };
+        json_cmd(&app, &req, &Json::obj().with("cmd", "tlsupload").with("cert", "CERT").with("key", "PRIVATE").with("pfx", "").with("password", "pfxpass"));
+        json_cmd(&app, &req, &Json::obj().with("cmd", "x".repeat(100_000)).with("text", "é".repeat(100_000)));
+        let rows = app.db.audit.all();
+        assert_eq!(rows.len(), 2);
+        for secret in ["PRIVATE", "CERT", "pfxpass"] { assert!(!rows[0].dump().contains(secret)); }
+        assert!(rows[1].dump().len() < 8192);
+        drop(app); let _ = std::fs::remove_dir_all(d);
+    }
 }

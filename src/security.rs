@@ -61,7 +61,11 @@ pub fn alarm_for_plate(app: &App, cam: &str, sighting: &Json) {
 
 // ---------------------------------------------------------------- audit trail
 pub fn audit(app: &App, user: &str, ip: &str, action: &str, detail: &Json) {
-    app.db.audit.insert(Json::obj().with("user", user).with("ip", ip).with("action", action).with("detail", detail.clone()));
+    // commands are logged before the role check, so their size must be limited
+    let action: String = action.chars().take(100).collect();
+    let text = detail.dump();
+    let detail = if text.len() > 4096 { Json::from(format!("{}… ({} bytes)", text.chars().take(1000).collect::<String>(), text.len())) } else { detail.clone() };
+    app.db.audit.insert(Json::obj().with("user", user).with("ip", ip).with("action", action).with("detail", detail));
 }
 
 // ---------------------------------------------------------------- health monitoring
@@ -157,15 +161,20 @@ pub fn export_case(app: &App, case_id: i64, user: &str, blur: bool) -> Result<Js
         files.push(Json::obj().with("file", name).with("kind", kind).with("bytes", data.len()).with("sha256", util::hex(&util::sha256(&data))).with("meta", meta));
         Ok(())
     };
-    let mut extra = vec![];
+    let (mut extra, mut missing) = (vec![], vec![]);
     for it in case.get("items").arr() {
         let (kind, id) = (it.get("kind").s(""), it.get("id").i(0));
-        match kind.as_str() {
-            "clip" => if let Some(c) = app.db.clips.get(id) { add(PathBuf::from(c.get("path").s("")), format!("clip{}_{}", id, c.get("file").s("")), if c.get("type").s("") == "snapshot" { "image" } else { "video" }, c)? },
-            "alert" => if let Some(a) = app.db.alerts.get(id) { if !a.get("image").s("").is_empty() { add(app.db.thumb_path(&a.get("image").s("")), format!("alert{}.jpg", id), "image", a)? } },
-            "plate" => if let Some(p) = app.db.plates.get(id) { if !p.get("image").s("").is_empty() { add(app.db.thumb_path(&p.get("image").s("")), format!("plate{}_{}.jpg", id, p.get("plate").s("")), "image", p)? } },
-            "bookmark" => if let Some(b) = app.db.bookmarks.get(id) { extra.push(Json::obj().with("kind", "bookmark").with("meta", b)); },
-            _ => {}
+        let found = match kind.as_str() {
+            "clip" => app.db.clips.get(id).map(|c| (PathBuf::from(c.get("path").s("")), format!("clip{}_{}", id, c.get("file").s("")), if c.get("type").s("") == "snapshot" { "image" } else { "video" }, c)),
+            "alert" => app.db.alerts.get(id).map(|a| (app.db.thumb_path(&a.get("image").s("")), format!("alert{}.jpg", id), "image", a)),
+            "plate" => app.db.plates.get(id).map(|p| (app.db.thumb_path(&p.get("image").s("")), format!("plate{}_{}.jpg", id, p.get("plate").s("")), "image", p)),
+            "bookmark" => { if let Some(b) = app.db.bookmarks.get(id) { extra.push(Json::obj().with("kind", "bookmark").with("meta", b)); continue } None }
+            _ => continue,
+        };
+        match found {
+            Some((src, name, k, meta)) if src.is_file() => add(src, name, k, meta)?,
+            // one lost file must not block the rest of the evidence: list it in the manifest and the answer
+            f => { missing.push(format!("{kind} #{id}")); extra.push(Json::obj().with("kind", kind.as_str()).with("id", id).with("missing", true).with("meta", f.map(|f| f.3).unwrap_or_default())); }
         }
     }
     drop(add);
@@ -178,7 +187,7 @@ pub fn export_case(app: &App, case_id: i64, user: &str, blur: bool) -> Result<Js
     std::fs::write(dir.join("manifest.sig"), &sig).map_err(|e| e.to_string())?;
     std::fs::write(dir.join("README.txt"), format!("Evidence package for case #{case_id} \"{}\".\nmanifest.json lists every file with its SHA-256 hash.\nmanifest.sig is an HMAC-SHA256 signature by the exporting IrisRS server; verify with the 'verify' command.\n", case.get("title").s(""))).ok();
     case_log(app, case_id, user, "export", &dir.to_string_lossy());
-    Ok(Json::obj().with("folder", dir.to_string_lossy().to_string()).with("signature", sig))
+    Ok(Json::obj().with("folder", dir.to_string_lossy().to_string()).with("signature", sig).with("missing", missing))
 }
 
 /// Verify an exported package: every file hash + manifest signature.
@@ -323,4 +332,24 @@ pub fn color_filter(cam: &Json) -> String {
 /// Full display/recording filter chain: rotate → colour → privacy masks.
 pub fn image_chain(cam: &Json) -> String {
     [rotate_filter(cam), color_filter(cam), privacy_filter(cam, false), timestamp_filter(cam, false)].into_iter().filter(|x| !x.is_empty()).collect::<Vec<_>>().join(",")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test] fn old_case_pictures_stay_and_a_lost_one_does_not_block_the_export() {
+        let (app, d) = App::for_test();
+        let old = |n: &str| { let i = app.db.save_thumb(b"jpeg", n); std::fs::File::options().write(true).open(app.db.thumb_path(&i)).unwrap().set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(400 * 86400)).unwrap(); i };
+        let (used, marked, unused) = (old("alert_x"), old("bm_x"), old("alert_x"));
+        app.db.bookmarks.insert(Json::obj().with("image", marked.as_str()));
+        let al = app.db.alerts.insert(Json::obj().with("image", used.as_str()));
+        let case = app.db.cases.insert(Json::obj().with("items", Json::Arr(vec![Json::obj().with("kind", "alert").with("id", al), Json::obj().with("kind", "clip").with("id", 99)])));
+        crate::services::housekeeping(&app);
+        assert!(app.db.thumb_path(&used).exists() && app.db.thumb_path(&marked).exists() && !app.db.thumb_path(&unused).exists());
+        let r = export_case(&app, case, "u", false).unwrap();
+        assert_eq!(r.get("missing").dump(), r#"["clip #99"]"#);
+        let v = verify_package(&app, &r.get("folder").s(""));
+        assert!(v.get("authentic").b(false), "{}", v.dump());
+        drop(app); let _ = std::fs::remove_dir_all(d);
+    }
 }

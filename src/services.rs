@@ -110,9 +110,15 @@ pub fn housekeeping(app: &App) {
         util::prune_empty_dirs(&dir);
         for f in app.other_folders(&name) { let _ = std::fs::create_dir_all(f); }
     }
-    // thumbnails older than the oldest alert retention
+    // thumbnails older than the oldest alert retention, except pictures that cases and bookmarks use
+    let mut used: std::collections::HashSet<String> = app.db.bookmarks.all().iter().map(|b| b.get("image").s("")).collect();
+    for c in app.db.cases.all() { for i in c.get("items").arr() {
+        let t = match i.get("kind").s("").as_str() { "alert" => &app.db.alerts, "plate" => &app.db.plates, _ => continue };
+        if let Some(r) = t.get(i.get("id").i(0)) { used.insert(r.get("image").s("")); }
+    } }
     let keep = st.get("alerts").get("max_age_days").f(30.0) * 86400.0;
     if keep > 0.0 { for e in std::fs::read_dir(app.db.dir.join("thumbs")).into_iter().flatten().flatten() {
+        if used.contains(e.file_name().to_string_lossy().as_ref()) { continue }
         if let Ok(m) = e.metadata() { if let Ok(t) = m.modified() { if t.elapsed().map(|d| d.as_secs_f64() > keep).unwrap_or(false) { let _ = std::fs::remove_file(e.path()); } } }
     }}
 }
