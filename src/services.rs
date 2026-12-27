@@ -11,8 +11,21 @@ pub fn start(app: Arc<App>) {
     let a = app.clone();
     std::thread::spawn(move || loop { scheduler_tick(&a); std::thread::sleep(Duration::from_secs(20)); });
     let a = app.clone();
-    std::thread::spawn(move || loop { std::thread::sleep(Duration::from_secs(60)); housekeeping(&a); });
+    std::thread::spawn(move || loop { std::thread::sleep(Duration::from_secs(60)); housekeeping(&a); retry_saves(&a); });
     std::thread::spawn(move || loop { std::thread::sleep(Duration::from_secs(3600)); for t in [&app.db.clips, &app.db.alerts, &app.db.plates, &app.db.known_plates] { t.compact() } });
+}
+
+/// Settings and database rows that could not be saved (disk full, drive offline…): try again.
+pub fn retry_saves(app: &App) {
+    if app.unsaved.load(Ordering::Relaxed) && app.save_cfg().is_ok() { app.log(0, "config", "the settings are saved again"); }
+    for (name, r) in app.db.catch_up() {
+        match r { Ok(()) => app.log(0, "database", &format!("{name}: saved again, nothing is missing")), Err(e) => app.log(2, "database", &format!("{name}: changes cannot be saved and would be lost at a restart: {e}")) }
+    }
+}
+
+/// Delete a recording's file. Already gone counts as deleted.
+pub fn remove_video(path: &str) -> std::io::Result<()> {
+    match std::fs::remove_file(path) { Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e), _ => Ok(()) }
 }
 
 fn hm(s: &str) -> i64 { let (h, m) = s.split_once(':').unwrap_or((s, "0")); h.parse::<i64>().unwrap_or(0) * 60 + m.parse::<i64>().unwrap_or(0) }
@@ -36,7 +49,7 @@ fn scheduler_tick(app: &App) {
     if !cfg.get("schedule").get("enabled").b(false) || app.hold_profile.load(Ordering::Relaxed) > 0 { return }
     if let Some(p) = scheduled_profile(cfg.get("schedule"), util::now()) {
         if p != app.profile() {
-            app.cfg.write().unwrap().set("profile", p); app.save_cfg();
+            app.cfg.write().unwrap().set("profile", p); let _ = app.save_cfg();
             app.log(0, "schedule", &format!("profile changed to {p}"));
         }
     }
@@ -58,7 +71,7 @@ pub fn camera_retention(app: &App) {
                 let near = app.db.alerts.query(|a| a.get("camera").s("") == short && { let at = a.get("time").i(0); let ae = a.get("end").i(at); ae + post >= cs && at - pre <= ce }, 1);
                 if near.is_empty() { del = true } else { app.db.clips.update(c.get("id").i(0), |x| { x.set("prune_unless_event", false); x.set("kept_for_event", true); }); }
             }
-            if del { let _ = std::fs::remove_file(c.get("path").s("")); app.db.clips.delete(c.get("id").i(0)); }
+            if del && remove_video(&c.get("path").s("")).is_ok() { app.db.clips.delete(c.get("id").i(0)); } // else: next minute
         }
     }
 }
@@ -86,6 +99,7 @@ pub fn housekeeping(app: &App) {
         files.sort_by_key(|f| f.2);
         let mut total: u64 = files.iter().map(|f| f.1).sum();
         let now = util::now();
+        let (mut failed, mut why) = (0, String::new());
         for (p, sz, t) in files {
             let too_old = max_age > 0.0 && (now - t) as f64 > max_age;
             let too_big = max_bytes > 0 && total > max_bytes;
@@ -99,14 +113,18 @@ pub fn housekeeping(app: &App) {
                 let rel = p.strip_prefix(&dir).map(|r| r.to_path_buf()).unwrap_or_else(|_| p.file_name().unwrap().into());
                 let np = app.folder(dest).join(rel);
                 if let Some(parent) = np.parent() { let _ = std::fs::create_dir_all(parent); }
-                if std::fs::rename(&p, &np).is_err() { if std::fs::copy(&p, &np).is_ok() { let _ = std::fs::remove_file(&p); } }
+                if std::fs::rename(&p, &np).is_err() {
+                    if let Err(e) = std::fs::copy(&p, &np) { let _ = std::fs::remove_file(&np); failed += 1; why = e.to_string(); continue }
+                    let _ = std::fs::remove_file(&p);
+                }
                 if let Some(c) = clip { app.db.clips.update(c.get("id").i(0), |c| { c.set("path", np.to_string_lossy().to_string()); c.set("folder", dest); }); }
             } else {
-                let _ = std::fs::remove_file(&p);
+                if let Err(e) = remove_video(&path_s) { failed += 1; why = e.to_string(); continue }
                 if let Some(c) = clip { app.db.clips.delete(c.get("id").i(0)); }
             }
             total = total.saturating_sub(sz);
         }
+        if failed > 0 { app.log(2, "storage", &format!("{}: {failed} old file(s) could not be moved or deleted ({why})", dir.display())); }
         util::prune_empty_dirs(&dir);
         for f in app.other_folders(&name) { let _ = std::fs::create_dir_all(f); }
     }
@@ -184,6 +202,23 @@ pub fn folder_usage_now(app: &App) -> Json {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test] fn a_failed_move_keeps_the_recording() {
+        let (app, d) = App::for_test();
+        std::fs::write(d.join("nas"), b"a file where the folder should be").unwrap();
+        { let mut c = app.cfg.write().unwrap(); let mut s = c.get("storage").clone();
+          let mut n = s.get("new").clone(); n.set("max_age_days", 1); n.set("on_full", "move:stored"); s.set("new", n);
+          let mut t = s.get("stored").clone(); t.set("path", d.join("nas").to_string_lossy().to_string()); s.set("stored", t); c.set("storage", s); }
+        let p = app.cam_dir("new", "cam", util::now()).join("cam_a.mp4"); std::fs::write(&p, b"video").unwrap();
+        std::fs::File::options().write(true).open(&p).unwrap().set_modified(std::time::SystemTime::now() - Duration::from_secs(2 * 86400)).unwrap();
+        let ps = p.to_string_lossy().to_string();
+        let id = app.db.clips.insert(Json::obj().with("camera", "cam").with("type", "video").with("path", ps.as_str()).with("end", util::now()));
+        housekeeping(&app);
+        assert!(p.exists()); assert_eq!(app.db.clips.get(id).unwrap().get("path").s(""), ps);
+        { let mut c = app.cfg.write().unwrap(); let mut s = c.get("storage").clone(); let mut t = s.get("stored").clone(); t.set("path", d.join("ok").to_string_lossy().to_string()); s.set("stored", t); c.set("storage", s); }
+        housekeeping(&app);
+        assert!(!p.exists() && std::path::Path::new(&app.db.clips.get(id).unwrap().get("path").s("")).exists());
+        drop(app); let _ = std::fs::remove_dir_all(d);
+    }
     #[test] fn sched() {
         let s = Json::parse(r#"{"rules":[{"days":[5],"start":"22:00","end":"06:00","profile":3},{"days":[],"start":"08:00","end":"17:00","profile":2}],"default_profile":1}"#).unwrap();
         assert_eq!(scheduled_profile(&s, util::from_civil(2026, 10, 30, 23, 0, 0)), Some(3)); // Fri 23:00

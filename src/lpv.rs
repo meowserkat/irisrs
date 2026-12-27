@@ -27,7 +27,7 @@ pub fn ensure_token(app: &App) {
         let mut c = app.cfg.write().unwrap();
         let mut l = c.get("lpv").clone(); if l.is_null() { l = Json::obj(); }
         l.set("token", util::rand_hex(16)); c.set("lpv", l);
-        drop(c); app.save_cfg();
+        drop(c); let _ = app.save_cfg();
     }
 }
 

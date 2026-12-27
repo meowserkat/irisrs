@@ -47,7 +47,8 @@ pub fn input_args(url: &str) -> Vec<String> {
     a
 }
 
-struct Rec { child: Child, clip_id: i64, start: i64, path: PathBuf, err: Arc<std::sync::Mutex<String>> }
+/// `opened_ms`: when the first video arrived (0 = not known)
+struct Rec { child: Child, clip_id: i64, start: i64, opened_ms: i64, path: PathBuf, err: Arc<std::sync::Mutex<String>> }
 
 /// A file name that isn't taken: when the clocks go back, the same local time comes twice.
 fn free_name(dir: &std::path::Path, stem: &str, ext: &str) -> String {
@@ -97,7 +98,7 @@ fn start_rec(app: &App, cfg: &Json, reason: &str, use_sub: bool) -> Option<Rec> 
             if let Some(mut e) = child.stderr.take() { let eb = err.clone(); std::thread::spawn(move || { let mut buf = [0u8; 2048]; while let Ok(n) = e.read(&mut buf) { if n == 0 { break } let mut g = eb.lock().unwrap(); g.push_str(&String::from_utf8_lossy(&buf[..n])); if g.len() > 4000 { let cut = g.len() - 2000; let cut = (cut..g.len()).find(|&i| g.is_char_boundary(i)).unwrap_or(0); g.drain(..cut); } } }); }
             let clip_id = app.db.clips.insert(Json::obj().with("camera", short.as_str()).with("file", file.as_str()).with("path", path.to_string_lossy().to_string())
                 .with("time", start).with("folder", folder.as_str()).with("type", "video").with("recording", true).with("reason", reason).with("alerts", 0));
-            Some(Rec { child, clip_id, start, path, err })
+            Some(Rec { child, clip_id, start, opened_ms: 0, path, err })
         }
         Err(e) => { app.log(2, &short, &format!("record start failed: {e}")); None }
     }
@@ -143,10 +144,10 @@ fn run(app: Arc<App>, st: Arc<CamState>) {
         let Some(cfg) = app.cam_cfg(&short) else { break };
         let mut cfg = cfg;
         // new stream addresses: try the recording stream again from scratch
-        let urls = stream_urls(&cfg); if urls != last_urls { if !last_urls.0.is_empty() { rs.use_sub = false; rs.fails = 0; rs.retry_at = 0; rs.diagnosed = false; st.status.lock().unwrap().rec_error.clear(); } last_urls = urls; }
+        let urls = stream_urls(&cfg); if urls != last_urls { if !last_urls.0.is_empty() { rs.use_sub = false; rs.fails = 0; rs.retry_at = 0; rs.diagnosed = false; rs.overlap_after = 0; st.status.lock().unwrap().rec_error.clear(); } last_urls = urls; }
         if !cfg.get("enabled").b(true) {
             st.status.lock().unwrap().online = false;
-            if let Some(r) = rs.rec.take() { let _ = stop_rec(&app, r); }
+            for r in rs.rec.take().into_iter().chain(rs.next.take()) { let _ = stop_rec(&app, r); }
             std::thread::sleep(Duration::from_secs(1)); continue;
         }
         let an = cfg.get("analysis");
@@ -184,7 +185,7 @@ fn run(app: Arc<App>, st: Arc<CamState>) {
         let mut trig_start = 0i64; let mut last_motion = 0i64; let mut alert_id = 0i64;
         { let mut s = st.status.lock().unwrap(); s.online = false; s.error.clear(); }
         let mut restart_reason = String::new();
-        let mut tamper = Tamper { last_mean: -1.0, ..Default::default() };
+        let mut tamper = Tamper::default();
                 let mut cfg_ver = cfg.dump();
         let mut mmin = (util::now() / 60, 0f32, 0f32, 0u32); // minute, max, sum, n (motion histogram)
         loop {
@@ -197,7 +198,7 @@ fn run(app: Arc<App>, st: Arc<CamState>) {
                     fps_count.0 += 1;
                     if now_ms - fps_count.1 >= 2000 { let mut s = st.status.lock().unwrap(); s.fps = fps_count.0 as f32 * 1000.0 / (now_ms - fps_count.1) as f32; s.online = true; fps_count = (0, now_ms); }
                     st.status.lock().unwrap().frames += 1;
-                    tamper_check(&app, &short, &cfg, &mut tamper, &frame, md.last_level, now_ms);
+                    tamper_check(&app, &short, &cfg, &mut tamper, &frame, now_ms);
                     if cfg.get("motion").get("enabled").b(true) && app.cam_active(&short) {
                         let r = md.feed(&frame, now_ms);
                         { let mut s = st.status.lock().unwrap(); s.motion_level = r.level; s.zones = r.zones.clone(); }
@@ -247,7 +248,7 @@ fn run(app: Arc<App>, st: Arc<CamState>) {
         }
         let _ = child.kill(); let _ = child.wait();
         let _ = std::fs::remove_file(app.live_dir().join(format!("{short}.jpg"))); // never show a frozen picture while offline
-        if let Some(r) = rs.rec.take() { let _ = stop_rec(&app, r); }
+        for r in rs.rec.take().into_iter().chain(rs.next.take()) { let _ = stop_rec(&app, r); }
         st.recording.store(false, Ordering::Relaxed);
         { let mut s = st.status.lock().unwrap(); s.online = false; s.restarts += 1; s.error = util::mask_creds(&restart_reason); }
         if !st.stop.load(Ordering::Relaxed) {
@@ -260,20 +261,17 @@ fn run(app: Arc<App>, st: Arc<CamState>) {
 }
 
 /// Camera tampering (sustained whole-image change: covered, moved, sprayed) and dark-image alarms.
-fn tamper_check(app: &App, short: &str, cfg: &Json, t: &mut Tamper, frame: &[u8], md_level: f32, now_ms: i64) {
+fn tamper_check(app: &App, short: &str, cfg: &Json, t: &mut Tamper, frame: &[u8], now_ms: i64) {
     let hw = cfg.get("hardware");
-                        if hw.get("tamper").b(false) || hw.get("dark_alarm").b(false) {
+    if hw.get("tamper").b(false) || hw.get("dark_alarm").b(false) {
         let mean = frame.iter().map(|&v| v as u64).sum::<u64>() as f64 / frame.len().max(1) as f64;
-        let min_ms = hw.get("tamper_min_s").i(20) * 1000;
-        let global = md_level >= 85.0 || (t.last_mean >= 0.0 && (mean - t.last_mean).abs() > 60.0);
-        if hw.get("tamper").b(false) && global { t.since.get_or_insert(now_ms); } else if !global { t.since = None; t.fired = false; }
-        if let Some(t0) = t.since { if !t.fired && now_ms - t0 >= min_ms.min(5000).max(1000) && md_level >= 50.0 {
-            t.fired = true; crate::security::raise_alarm(app, short, hw.get("tamper_priority").i(2), &format!("Camera tampering suspected on {}", cfg.get("name").s(short)), "tamper", 0, ""); crate::security::health_event(app, short, "tamper", "whole-image change"); } }
+        let min_ms = hw.get("tamper_min_s").i(20).max(1) * 1000;
+        if hw.get("tamper").b(false) && t.covered(frame, min_ms, now_ms) {
+            crate::security::raise_alarm(app, short, hw.get("tamper_priority").i(2), &format!("Camera tampering suspected on {}", cfg.get("name").s(short)), "tamper", 0, ""); crate::security::health_event(app, short, "tamper", "whole-image change"); }
         let dark = mean < hw.get("dark_level").f(12.0);
         if hw.get("dark_alarm").b(false) && dark { t.dark_since.get_or_insert(now_ms); } else { t.dark_since = None; t.dark_fired = false; }
         if let Some(t0) = t.dark_since { if !t.dark_fired && now_ms - t0 >= min_ms {
             t.dark_fired = true; crate::security::raise_alarm(app, short, hw.get("tamper_priority").i(2), &format!("Dark image on {} (covered or no light)", cfg.get("name").s(short)), "dark", 0, ""); crate::security::health_event(app, short, "dark", &format!("mean luminance {mean:.0}")); } }
-        if t.last_mean < 0.0 || t.since.is_none() { t.last_mean = if t.last_mean < 0.0 { mean } else { t.last_mean * 0.98 + mean * 0.02 }; }
     }
 }
 
@@ -308,7 +306,7 @@ fn axis_fix_params(app: &Arc<App>, short: &str) {
             { let mut g = app.cfg.write().unwrap(); let mut cams = g.get("cameras").arr().to_vec();
               for c in cams.iter_mut() { if c.get("short").s("") == short { c.set("main_params", good.as_str()); } }
               g.set("cameras", Json::Arr(cams)); }
-            app.save_cfg();
+            let _ = app.save_cfg();
             app.log(1, short, &format!("the camera does not accept {} — removed it; recording stream is now: {}", dropped.join(", "), if good.is_empty() { "camera default" } else { &good }));
         }
         None => app.log(2, short, "the recording stream is refused even with the camera's default settings — check the camera's stream/encoder settings in its own web page"),
@@ -316,7 +314,28 @@ fn axis_fix_params(app: &Arc<App>, short: &str) {
 }
 
 #[derive(Default)]
-struct RecState { rec: Option<Rec>, fails: u32, retry_at: i64, use_sub: bool, manual_since: Option<i64>, diagnosed: bool }
+struct RecState { rec: Option<Rec>, fails: u32, retry_at: i64, use_sub: bool, manual_since: Option<i64>, diagnosed: bool,
+    /// the recorder that takes over from `rec` as soon as it has video, so no seconds are missing
+    next: Option<Rec>,
+    /// this camera refused a second connection: stop before starting until then
+    overlap_after: i64 }
+
+/// Time for a new chunk: start its recorder beside the running one. True when the running one can stop.
+fn next_ready(app: &App, cfg: &Json, short: &str, reason: &str, rs: &mut RecState) -> bool {
+    if util::now() < rs.overlap_after { return true }
+    if rs.next.is_none() { rs.next = start_rec(app, cfg, reason, rs.use_sub); return rs.next.is_none() }
+    let n = rs.next.as_mut().unwrap();
+    let size = std::fs::metadata(&n.path).map(|m| m.len()).unwrap_or(0);
+    if n.opened_ms == 0 && size > 0 { n.opened_ms = util::now_ms(); n.start = n.opened_ms / 1000; let s = n.start; app.db.clips.update(n.clip_id, |c| { c.set("time", s); }); }
+    let dead = matches!(n.child.try_wait(), Ok(Some(_)));
+    // ffmpeg opens the file once the camera sends video, but may write that video only seconds later
+    if !dead && n.opened_ms > 0 { return util::now_ms() - n.opened_ms >= 2000 }
+    if !dead && util::now() - n.start < 15 { return false }
+    rs.overlap_after = util::now() + 86400;
+    app.log(1, short, "the camera did not give a second connection to change recording files without a gap; the next 24 hours have a short gap at each new file");
+    if let Some(n) = rs.next.take() { let _ = stop_rec(app, n); }
+    true
+}
 
 /// Recording state machine: start/stop/rotate chunks, failure handling and fallback stream.
 fn rec_tick(app: &Arc<App>, st: &CamState, cfg: &Json, short: &str, rs: &mut RecState, alert_id: i64) {
@@ -330,6 +349,7 @@ fn rec_tick(app: &Arc<App>, st: &CamState, cfg: &Json, short: &str, rs: &mut Rec
         "continuous" | "continuous_alerts" => true, "triggered" => pre_event || st.triggered.load(Ordering::Relaxed), _ => false });
     // chunk length: camera "chunk_minutes" override, else global recording.chunk_minutes (default 15)
     let chunk = if pre_event { 60 } else { let c = cfg.get("record").get("chunk_minutes").f(0.0); let g = app.cfg().get("recording").get("chunk_minutes").f(15.0); ((if c > 0.0 { c } else { g }) * 60.0).max(60.0) as i64 };
+    let reason = if st.manual_rec.load(Ordering::Relaxed) { "manual" } else { &mode };
     if let Some(r) = &mut rs.rec {
         let dead = matches!(r.child.try_wait(), Ok(Some(_)));
         // rotate on clock-aligned boundaries (e.g. :00 :15 :30 :45) and at local midnight (new date folder)
@@ -337,10 +357,17 @@ fn rec_tick(app: &Arc<App>, st: &CamState, cfg: &Json, short: &str, rs: &mut Rec
         let crossed = now_l / chunk != start_l / chunk || now_l / 86400 != start_l / 86400;
         // recording folder changed in Storage settings: start the next piece in the new folder now
         let moved = !r.path.starts_with(app.folder(&cfg.get("record").get("folder").s("new")));
-        if moved { app.log(0, short, "recording folder changed — continuing in the new folder"); }
-        if !want || dead || crossed || moved || util::now() - r.start >= chunk {
+        if moved && rs.next.is_none() { app.log(0, short, "recording folder changed — continuing in the new folder"); }
+        let due = crossed || moved || util::now() - r.start >= chunk;
+        if !want || dead || due && next_ready(app, cfg, short, reason, rs) {
             let r = rs.rec.take().unwrap(); let ran = util::now() - r.start;
-            match stop_rec(app, r) {
+            let (id, start, start_ms) = (r.clip_id, r.start, if r.opened_ms > 0 { r.opened_ms } else { r.start * 1000 });
+            let res = stop_rec(app, r);
+            // both files contain the seconds of the change: on the timeline this one ends where the next begins
+            if let (Ok(()), false, Some(n)) = (&res, dead, rs.next.as_ref().filter(|n| want && n.opened_ms > 0)) {
+                app.db.clips.update(id, |c| { c.set("end", n.start); c.set("duration", n.start - start); c.set("cut", (n.opened_ms - start_ms) as f64 / 1000.0); });
+            }
+            match res {
                 Ok(()) if !dead || ran >= 20 => { if rs.fails > 0 || !st.status.lock().unwrap().rec_error.is_empty() { app.log(0, short, if rs.use_sub { "recording is working (secondary stream)" } else { "recording is working again" }); } rs.fails = 0; st.status.lock().unwrap().rec_error.clear(); }
                 res => {
                     // recorder died early or wrote nothing: report it, wait, and after two failures try the secondary stream
@@ -359,9 +386,10 @@ fn rec_tick(app: &Arc<App>, st: &CamState, cfg: &Json, short: &str, rs: &mut Rec
             }
         }
     }
-    if want && rs.rec.is_none() && util::now() >= rs.retry_at {
+    if !want { if let Some(n) = rs.next.take() { let _ = stop_rec(app, n); } }
+    if want && rs.rec.is_none() && (rs.next.is_some() || util::now() >= rs.retry_at) {
         let storage_alarm = cfg.get("hardware").get("storage_alarm").b(false);
-        rs.rec = start_rec(app, cfg, if st.manual_rec.load(Ordering::Relaxed) { "manual" } else { &mode }, rs.use_sub);
+        rs.rec = rs.next.take().or_else(|| start_rec(app, cfg, reason, rs.use_sub));
         if rs.rec.is_none() && storage_alarm { crate::security::raise_alarm(app, short, 2, &format!("Recording failed to start on {} (storage error)", cfg.get("name").s(short)), "storage", 0, ""); }
         if let Some(r) = &rs.rec { if pre_event { let cid = r.clip_id; app.db.clips.update(cid, |c| { c.set("prune_unless_event", true); }); } }
         if let (Some(r), true) = (&rs.rec, st.triggered.load(Ordering::Relaxed) && alert_id > 0) {
@@ -497,6 +525,33 @@ mod tests {
         assert_eq!(run(), (false, String::new())); // a real "nothing found" still cancels
         drop(app); let _ = std::fs::remove_dir_all(d);
     }
+    #[test] fn covered_camera_is_reported_after_the_set_time() {
+        let mut t = Tamper::default(); let scene: Vec<u8> = (0..1000).map(|i| 100 + (i % 100) as u8).collect(); let black = vec![5u8; 1000];
+        for s in 0..60 { assert!(!t.covered(&scene, 20_000, s * 1000)); }
+        for s in 60..70 { assert!(!t.covered(&black, 20_000, s * 1000)); } // 10 s: too short
+        for s in 70..80 { assert!(!t.covered(&scene, 20_000, s * 1000)); }
+        let hits: Vec<i64> = (80..200).filter(|s| t.covered(&black, 20_000, s * 1000)).collect();
+        assert_eq!(hits, vec![100]); // once, 20 s after it was covered
+    }
+    #[test] fn new_chunk_starts_before_the_old_one_stops() {
+        let (app, d) = App::for_test();
+        if !crate::state::ffmpeg_works(&app.ffmpeg()) { eprintln!("skipped: needs ffmpeg"); return }
+        let cfg = Json::parse(r#"{"short":"x","url":"lavfi:testsrc=size=640x360:rate=10","record":{"mode":"continuous","audio":false,"encode":"libx264"}}"#).unwrap();
+        app.cfg.write().unwrap().set("cameras", Json::Arr(vec![cfg.clone()]));
+        let st = CamState::new("x"); st.manual_rec.store(true, Ordering::Relaxed); let mut rs = RecState::default();
+        let tick = |rs: &mut RecState| { rec_tick(&app, &st, &cfg, "x", rs, 0); std::thread::sleep(Duration::from_millis(100)); };
+        for _ in 0..80 { tick(&mut rs); }
+        let first = rs.rec.as_ref().unwrap().clip_id;
+        { let r = rs.rec.as_mut().unwrap(); r.opened_ms = r.start * 1000; r.start -= 3600; } // the chunk is full
+        let t0 = std::time::Instant::now();
+        while rs.rec.as_ref().unwrap().clip_id == first { assert!(t0.elapsed().as_secs() < 14); tick(&mut rs); }
+        assert_eq!(rs.overlap_after, 0);
+        let (a, b) = (app.db.clips.get(first).unwrap(), app.db.clips.get(rs.rec.as_ref().unwrap().clip_id).unwrap());
+        assert_eq!(a.get("end").i(0), b.get("time").i(0)); assert!((7.0..22.0).contains(&a.get("cut").f(0.0)), "{}", a.dump());
+        assert!(!a.get("recording").b(true) && b.get("recording").b(false));
+        if let Some(r) = rs.rec.take() { let _ = stop_rec(&app, r); }
+        drop(app); let _ = std::fs::remove_dir_all(d);
+    }
     #[test] fn axis_urls() {
         let c = Json::parse(r#"{"type":"axis","host":"10.0.0.5","user":"root","pass":"p@ss"}"#).unwrap();
         let (m, s) = stream_urls(&c);
@@ -511,4 +566,23 @@ mod tests {
 }
 
 #[derive(Default)]
-struct Tamper { last_mean: f64, since: Option<i64>, fired: bool, dark_since: Option<i64>, dark_fired: bool }
+struct Tamper { normal: Vec<f32>, since: Option<i64>, dark_since: Option<i64>, dark_fired: bool }
+impl Tamper {
+    /// True once when the whole picture has differed from the normal one for `min_ms`. Works without
+    /// motion detection. The normal picture follows slow changes, but not while tampering is suspected.
+    fn covered(&mut self, frame: &[u8], min_ms: i64, now_ms: i64) -> bool {
+        if self.normal.len() != frame.len() { self.normal = frame.iter().map(|&v| v as f32).collect(); self.since = None; return false }
+        let n = frame.len().max(1) as f32;
+        let (mut changed, mut diff) = (0u32, 0f32);
+        for (v, b) in frame.iter().zip(&self.normal) { let d = *v as f32 - b; diff += d; if d.abs() > 36.0 { changed += 1; } }
+        let pct = changed as f32 * 100.0 / n;
+        if pct < 85.0 && !(pct >= 50.0 && (diff / n).abs() > 60.0) {
+            self.since = None;
+            for (v, b) in frame.iter().zip(self.normal.iter_mut()) { *b += 0.02 * (*v as f32 - *b); }
+            return false
+        }
+        if now_ms - *self.since.get_or_insert(now_ms) < min_ms { return false }
+        // reported: what the camera shows now is the new normal, so a later change is noticed too
+        self.normal.clear(); self.since = None; true
+    }
+}

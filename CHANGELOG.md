@@ -10,6 +10,7 @@ Every release lists **Added**, **Changed**, **Fixed** and **Known limitations** 
 ### Security fixes
 - **The HTTPS private key was written to the audit log** when a certificate was uploaded as separate files. Uploaded keys, certificates and files are no longer logged, and entries over 4 KB are shortened. Old entries are not changed: **if you uploaded a certificate and key this way, replace that certificate**, because the key is still in `data/db/audit.jsonl` and in earlier audit exports.
 - **A password could become `********`** after renaming a user, or after importing settings without passwords. Saving or importing is now refused, with the user's name, until a password is entered. If a user already has that password, saving in System settings asks for a new one.
+- **Email passwords are only sent encrypted.** With a user name set, `smtp://` servers must now offer encryption (STARTTLS). **A mail server with a login but no encryption no longer works**; remove the user name if it accepts mail without login.
 
 ### Fixed
 - **Alerts were cancelled when the AI server didn't answer.** They are now confirmed with the note "AI unavailable", so alert actions still run.
@@ -18,6 +19,13 @@ Every release lists **Added**, **Changed**, **Fixed** and **Known limitations** 
 - **Cases older than 30 days couldn't be exported**, because their pictures had been deleted. Pictures used by cases and bookmarks are kept. If a file is missing anyway, the export continues and lists it under `missing`, also in the manifest.
 - **Recordings could be overwritten in the hour that repeats when the clocks go back.** The second file now gets `_2` in its name. Snapshots too.
 - **Protected recordings could be forgotten and then deleted** once the list of recordings passed about 200,000 entries. The limit is now 5 million.
+- **Missing seconds between recording files.** The new file's recorder now starts before the old one stops. For a few seconds the camera therefore gets a second recording connection. If it refuses, IrisRS writes that to the log and works as before for 24 hours.
+- **The tampering alarm** now also works with motion detection off, and "Minimum duration" is used as set. It was cut to 5 seconds before, so with the default of 20 seconds the alarm comes later than it did.
+- **Failed file moves and deletes** no longer change the list of recordings, so existing video doesn't disappear from playback.
+- **Failed saves are reported.** When settings can't be saved, the page says so. Settings and records that couldn't be saved are logged and saved again as soon as it works.
+- Two quick changes to the same record could be saved in the wrong order, so the older one came back after a restart.
+- An export could hang when ffmpeg reported many errors.
+- Clients that stop reading are disconnected after 30 seconds. Many of them could block the web page.
 
 ### Known limitations
 - Pictures and records lost before this version can't be brought back.

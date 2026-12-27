@@ -15,6 +15,8 @@ pub struct Table {
     max_rows: usize,
     /// lines in the file that are superseded updates or deletions (compacted when this grows)
     stale: std::sync::atomic::AtomicUsize,
+    /// a row could not be written (disk full…): the file is behind the rows in memory
+    behind: std::sync::atomic::AtomicBool,
 }
 
 /// Rows are kept in id order, so a row is found by binary search instead of a full scan.
@@ -63,13 +65,17 @@ impl Table {
         if rows.len() > max_rows { let n = rows.len() - max_rows; rows.drain(0..n); }
         let next = rows.iter().map(|r| r.get("id").i(0)).max().unwrap_or(0) + 1;
         let rewrite = copied && (bad > 0 || lines != rows.len());
-        let t = Table { path, rows: Mutex::new(rows), next_id: Mutex::new(next), max_rows, stale: std::sync::atomic::AtomicUsize::new(0) };
+        let t = Table { path, rows: Mutex::new(rows), next_id: Mutex::new(next), max_rows, stale: std::sync::atomic::AtomicUsize::new(0), behind: false.into() };
         if rewrite { t.compact(); }
         t
     }
+    /// Call it while holding the rows lock, so the file gets the changes in the order they were made.
     fn append(&self, v: &Json) {
-        if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(&self.path) { let _ = writeln!(f, "{}", v.dump()); }
+        let r = OpenOptions::new().create(true).append(true).open(&self.path).and_then(|mut f| f.write_all(format!("{}\n", v.dump()).as_bytes()));
+        if r.is_err() { self.behind.store(true, std::sync::atomic::Ordering::Relaxed); }
     }
+    /// After failed writes: write the whole table again. None = nothing was missing.
+    fn catch_up(&self) -> Option<std::io::Result<()>> { self.behind.load(std::sync::atomic::Ordering::Relaxed).then(|| self.rewrite()) }
     /// One more superseded line in the file; rewrite the file once they outnumber the live rows.
     fn bump_stale(&self, live: usize) {
         let n = self.stale.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
@@ -90,16 +96,18 @@ impl Table {
         let mut rows = self.rows.lock().unwrap();
         let i = find(&rows, id)?;
         f(&mut rows[i]);
-        let c = rows[i].clone(); let live = rows.len(); drop(rows);
-        self.append(&c);
+        let c = rows[i].clone(); let live = rows.len();
+        self.append(&c); drop(rows);
         self.bump_stale(live);
         Some(c)
     }
     pub fn delete(&self, id: i64) -> bool {
         let mut rows = self.rows.lock().unwrap();
         let hit = match find(&rows, id) { Some(i) => { rows.remove(i); true } None => false };
-        let live = rows.len(); drop(rows);
-        if hit { self.append(&Json::obj().with("id", id).with("_deleted", true)); self.bump_stale(live); }
+        let live = rows.len();
+        if hit { self.append(&Json::obj().with("id", id).with("_deleted", true)); }
+        drop(rows);
+        if hit { self.bump_stale(live); }
         hit
     }
     pub fn get(&self, id: i64) -> Option<Json> { let rows = self.rows.lock().unwrap(); find(&rows, id).map(|i| rows[i].clone()) }
@@ -109,15 +117,18 @@ impl Table {
     pub fn all(&self) -> Vec<Json> { self.rows.lock().unwrap().clone() }
     pub fn len(&self) -> usize { self.rows.lock().unwrap().len() }
     /// Rewrite the file with only live rows (drops superseded updates / tombstones).
-    pub fn compact(&self) {
+    pub fn compact(&self) { let _ = self.rewrite(); }
+    fn rewrite(&self) -> std::io::Result<()> {
         let rows = self.rows.lock().unwrap();
         let tmp = self.path.with_extension("tmp");
-        let ok = fs::File::create(&tmp).and_then(|f| {
+        let r = fs::File::create(&tmp).and_then(|f| {
             let mut w = std::io::BufWriter::new(f);
             for r in rows.iter() { writeln!(w, "{}", r.dump())?; }
             w.into_inner().map_err(|e| e.into_error())?.sync_all()
-        }).is_ok();
-        if ok && fs::rename(&tmp, &self.path).is_ok() { self.stale.store(0, std::sync::atomic::Ordering::Relaxed); }
+        }).and_then(|_| fs::rename(&tmp, &self.path));
+        if r.is_ok() { self.stale.store(0, std::sync::atomic::Ordering::Relaxed); self.behind.store(false, std::sync::atomic::Ordering::Relaxed); }
+        else { let _ = fs::remove_file(&tmp); }
+        r
     }
 }
 
@@ -156,6 +167,11 @@ impl Db {
             motion: Table::open(&dir, "motion", 600_000),
             dir,
         }
+    }
+    /// Tables with rows that could not be saved: try again, and say how it went.
+    pub fn catch_up(&self) -> Vec<(&'static str, std::io::Result<()>)> {
+        [("clips", &self.clips), ("alerts", &self.alerts), ("objects", &self.objects), ("plates", &self.plates), ("known_plates", &self.known_plates), ("log", &self.log), ("alarms", &self.alarms),
+            ("bookmarks", &self.bookmarks), ("audit", &self.audit), ("cases", &self.cases), ("health", &self.health), ("motion", &self.motion)].into_iter().filter_map(|(n, t)| t.catch_up().map(|r| (n, r))).collect()
     }
     pub fn thumb_path(&self, name: &str) -> PathBuf { self.dir.join("thumbs").join(name) }
     pub fn save_thumb(&self, jpeg: &[u8], prefix: &str) -> String {
@@ -216,6 +232,32 @@ mod tests {
         let copies: Vec<_> = fs::read_dir(&dir).unwrap().flatten().filter(|e| e.file_name().to_string_lossy().contains(".broken-")).collect();
         assert_eq!(copies.len(), 1);
         assert_eq!(fs::read(copies[0].path()).unwrap(), raw);
+        let _ = fs::remove_dir_all(&dir);
+    }
+    #[test]
+    fn last_change_wins_after_a_restart() {
+        let dir = std::env::temp_dir().join(format!("irisrs_dbtest_{}", util::rand_hex(6)));
+        let _ = fs::create_dir_all(&dir);
+        for _ in 0..20 {
+            let t = Table::open(&dir, "t", 100);
+            let id = t.insert(Json::obj().with("n", 0));
+            std::thread::scope(|s| for _ in 0..8 { s.spawn(|| for _ in 0..10 { t.update(id, |r| { r.set("n", r.get("n").i(0) + 1); }); }); });
+            assert_eq!(Table::open(&dir, "t", 100).get(id).unwrap().get("n").i(0), 80);
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+    #[test]
+    fn rows_that_could_not_be_written_are_saved_later() {
+        let dir = std::env::temp_dir().join(format!("irisrs_dbtest_{}", util::rand_hex(6)));
+        let _ = fs::create_dir_all(&dir);
+        let t = Table::open(&dir, "t", 100);
+        fs::create_dir(dir.join("t.jsonl")).unwrap(); // a folder in the way: writing fails
+        t.insert(Json::obj());
+        assert!(t.catch_up().unwrap().is_err());
+        fs::remove_dir(dir.join("t.jsonl")).unwrap();
+        assert!(t.catch_up().unwrap().is_ok());
+        assert!(t.catch_up().is_none());
+        assert_eq!(Table::open(&dir, "t", 100).len(), 1);
         let _ = fs::remove_dir_all(&dir);
     }
     #[test]

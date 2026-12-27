@@ -145,7 +145,7 @@ pub fn install(app: std::sync::Arc<App>, method: &str) -> Result<(), String> {
             if !up { return Err("installed, but the server did not answer on port 32168 within 4 minutes — check Windows Services for \"CodeProject.AI Server\"".into()) }
             // use it
             { let mut c = app.cfg.write().unwrap(); let mut ai = c.get("ai").clone(); ai.set("provider", "codeproject"); if ai.get("url").s("").is_empty() { ai.set("url", "http://127.0.0.1:32168"); } c.set("ai", ai); }
-            app.save_cfg();
+            let _ = app.save_cfg();
             step("installing the License Plate Reader module…");
             match install_alpr(&app) { Ok(m) => step(&m), Err(e) => step(&format!("server installed; plate reader module: {e}")) }
             Ok(())
@@ -159,7 +159,7 @@ pub fn install(app: std::sync::Arc<App>, method: &str) -> Result<(), String> {
 /// Turn CodeProject.AI on/off: IrisRS uses it (or not), and the container / Windows service is started or stopped.
 pub fn enable(app: &App, on: bool) -> String {
     { let mut c = app.cfg.write().unwrap(); let mut ai = c.get("ai").clone(); ai.set("provider", if on { "codeproject" } else { "none" }); c.set("ai", ai); }
-    app.save_cfg();
+    let _ = app.save_cfg();
     let mut note = String::new();
     if docker_ok() && container_state().is_some() {
         if run("docker", &[if on { "start" } else { "stop" }, CONTAINER]).is_none() { note = "could not start/stop the Docker container".into(); }
