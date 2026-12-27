@@ -99,7 +99,7 @@ Every release lists **Added**, **Changed**, **Fixed** and **Known limitations** 
 
 ### Downloads and instructions
 - **One link for the newest version:** every release also updates `irisrs-latest`, so
-  `https://github.com/meowserkat/claude-projects/releases/download/irisrs-latest/IrisRS-Setup.exe` always downloads the newest setup program.
+  `https://github.com/meowserkat/irisrs/releases/download/irisrs-latest/IrisRS-Setup.exe` always downloads the newest setup program.
 - **Portable zip** (`IrisRS-Portable-<version>.zip`) with every release: `irisrs.exe`, ffmpeg and curl, to run from any folder without installing.
 - Release notes on GitHub now come from this changelog, with install steps at the top.
 - **README rewritten** as a short step-by-step guide: download, install, log in, add cameras, upgrade, uninstall, where files are, help and security notes. The detailed reference follows below it.
