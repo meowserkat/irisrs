@@ -74,6 +74,8 @@ const MAX_LINE: usize = 16 * 1024;
 const MAX_HEADERS: usize = 100;
 /// Largest request body (configuration imports, certificate and sound uploads, floor plans).
 const MAX_BODY: usize = 64 << 20;
+/// A client that takes no data for this long is disconnected (pages only: a paused video may wait).
+const WRITE_TIMEOUT: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 30 });
 
 /// read_line with a length limit: a client sending an endless line can't use up memory.
 fn read_line_limited<R: BufRead>(r: &mut R, out: &mut String) -> std::io::Result<usize> {
@@ -94,6 +96,7 @@ pub fn serve(addr: &str, handler: Arc<dyn Fn(Request) -> Response + Send + Sync>
         std::thread::spawn(move || {
             let _slot = slot;
             let _ = s.set_read_timeout(Some(Duration::from_secs(30)));
+            let _ = s.set_write_timeout(Some(WRITE_TIMEOUT));
             let tls = HTTPS.get().and_then(|f| f());
             // a TLS connection starts with a handshake record (0x16); anything else is plain HTTP
             let mut first = [0u8; 1];
@@ -178,7 +181,7 @@ fn handle(s: Conn, h: Arc<dyn Fn(Request) -> Response + Send + Sync>) -> std::io
                 s.write_all(head.as_bytes())?; s.write_all(&b)?; s.flush()?;
                 if !keep { if let Conn::Tls(t) = s { t.conn.send_close_notify(); let _ = t.flush(); } return Ok(()) }
             }
-            Body::Stream(f) => { head += "Connection: close\r\n\r\n"; let s = r.get_mut(); s.write_all(head.as_bytes())?; s.tcp().set_read_timeout(None)?; f(s); let _ = s.flush(); return Ok(()) }
+            Body::Stream(f) => { head += "Connection: close\r\n\r\n"; let s = r.get_mut(); s.write_all(head.as_bytes())?; s.tcp().set_read_timeout(None)?; s.tcp().set_write_timeout(None)?; f(s); let _ = s.flush(); return Ok(()) }
         }
     }
 }
@@ -255,8 +258,8 @@ impl Client {
         let p = std::env::temp_dir().join(format!("irisrs_mail_{}", util::rand_hex(8)));
         std::fs::write(&p, msg).map_err(|e| e.to_string())?;
         let mut c = Command::new(&self.curl);
-        // smtps:// = TLS from the start; smtp:// = STARTTLS when the server offers it (plain for local relays)
-        c.args(["-sS", "--connect-timeout", "15", "--max-time", "60", if url.starts_with("smtps://") { "--ssl-reqd" } else { "--ssl" }, "--url", url, "--mail-from", &from_addr]);
+        // smtps:// = TLS from the start; smtp:// = STARTTLS, required when a password is sent (plain only for relays without login)
+        c.args(["-sS", "--connect-timeout", "15", "--max-time", "60", if url.starts_with("smtps://") || !user.is_empty() { "--ssl-reqd" } else { "--ssl" }, "--url", url, "--mail-from", &from_addr]);
         for rc in &rcpts { c.args(["--mail-rcpt", rc]); }
         let conf = if user.is_empty() { String::new() } else { format!("user = {}\n", curl_quote(&format!("{user}:{pass}"))) };
         c.arg("-T").arg(&p).arg("-v");
@@ -420,7 +423,40 @@ pub fn smtp_url(u: &str) -> Result<String, String> {
 
 #[cfg(test)]
 mod smtp_tests {
-    use super::smtp_url;
+    use super::*;
+    #[test]
+    fn no_password_without_encryption() {
+        // a mail server that offers a login but no encryption
+        let l = TcpListener::bind("127.0.0.1:0").unwrap(); let port = l.local_addr().unwrap().port();
+        let seen = std::thread::spawn(move || {
+            let (mut s, _) = l.accept().unwrap(); let _ = s.set_read_timeout(Some(Duration::from_secs(10)));
+            let _ = s.write_all(b"220 test\r\n"); let mut all = String::new();
+            for line in BufReader::new(s.try_clone().unwrap()).lines().map_while(Result::ok) {
+                all += &line; all += "\n";
+                let _ = s.write_all(if line.starts_with("EHLO") { b"250-test\r\n250 AUTH PLAIN LOGIN\r\n" } else if line.starts_with("QUIT") { b"221 bye\r\n" } else { b"500 no\r\n" });
+            }
+            all
+        });
+        let r = Client { curl: "curl".into() }.smtp(&format!("smtp://127.0.0.1:{port}"), "me", "secret", "a@x.com", "b@x.com", "s", "b", None);
+        assert!(r.is_err());
+        let seen = seen.join().unwrap();
+        assert!(seen.contains("EHLO") && !seen.contains("AUTH"), "{seen}");
+    }
+    #[test]
+    fn a_client_that_never_reads_is_dropped() {
+        const N: usize = 20 << 20;
+        let port = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+        std::thread::spawn(move || serve(&format!("127.0.0.1:{port}"), Arc::new(|r| {
+            let mut resp = Response::new(200, "text/plain", vec![0u8; if r.path == "/page" { N } else { 0 }]);
+            if r.path == "/video" { resp.body = Body::Stream(Box::new(|s| { for _ in 0..5 * N / 65536 { if s.write_all(&[0u8; 65536]).is_err() { return } } })); }
+            resp
+        })));
+        let get = |path: &str| { let mut s = loop { if let Ok(s) = TcpStream::connect(("127.0.0.1", port)) { break s } std::thread::sleep(Duration::from_millis(20)); };
+            for _ in 0..5 { s.write_all(format!("GET {path} HTTP/1.1\r\n\r\n").as_bytes()).unwrap(); } // Windows takes one whole page at once: ask for five
+            std::thread::sleep(Duration::from_secs(3)); let mut n = 0; let mut b = vec![0u8; 1 << 16]; while let Ok(k) = s.read(&mut b) { if k == 0 { break } n += k; } n };
+        assert!(get("/page") < 5 * N);
+        assert!(get("/video") >= 5 * N); // a paused video goes on
+    }
     #[test]
     fn smtp_urls() {
         assert_eq!(smtp_url("smtp.gmail.com:587").unwrap(), "smtp://smtp.gmail.com:587");

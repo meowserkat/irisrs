@@ -63,13 +63,13 @@ pub fn analyze(app: &App, jpeg_path: &Path, objects: bool, lpr: bool, lpr_whole:
                 let u = format!("{}/v1/vision/detection", url.trim_end_matches('/'));
                 r.url = &u; r.files.push(("image".into(), jpeg_path.into())); r.form.push(("min_confidence".into(), minc.to_string()));
                 match app.client.send(r) {
-                    Ok((_, b)) => {
+                    Ok((code, b)) => {
                         let j = Json::parse(&String::from_utf8_lossy(&b)).unwrap_or_default();
                         for p in j.get("predictions").arr() {
                             let bb = [p.get("x_min").f(0.0) / w, p.get("y_min").f(0.0) / h, (p.get("x_max").f(0.0) - p.get("x_min").f(0.0)) / w, (p.get("y_max").f(0.0) - p.get("y_min").f(0.0)) / h];
                             res.objects.push(Detection { label: p.get("label").s("?").to_lowercase(), confidence: p.get("confidence").f(0.0), bbox: bb, color: String::new() });
                         }
-                        if !j.get("success").b(true) { res.error = j.get("error").s("detection failed") }
+                        if code >= 400 || j.is_null() || !j.get("success").b(true) { res.error = j.get("error").s(&format!("detection failed (HTTP {code})")) }
                     }
                     Err(e) => res.error = e,
                 }
@@ -79,7 +79,10 @@ pub fn analyze(app: &App, jpeg_path: &Path, objects: bool, lpr: bool, lpr_whole:
                 let mut r = crate::http::ClientReq::new("POST", "");
                 let u = format!("{}/v1/vision/alpr", url.trim_end_matches('/'));
                 r.url = &u; r.files.push(("upload".into(), jpeg_path.into())); r.files.push(("image".into(), jpeg_path.into()));
-                if let Ok((_, b)) = app.client.send(r) {
+                let sent = app.client.send(r);
+                // plates are all that was asked for: a failed request must not look like "no plate"
+                if !objects && lpr_whole { match &sent { Err(e) => res.error = e.clone(), Ok((code, _)) if *code >= 400 => res.error = format!("plate reader failed (HTTP {code})"), _ => {} } }
+                if let Ok((_, b)) = sent {
                     let j = Json::parse(&String::from_utf8_lossy(&b)).unwrap_or_default();
                     for p in j.get("predictions").arr() {
                         let plate = p.get("plate").str().map(String::from).unwrap_or_else(|| p.get("label").s("").trim_start_matches("Plate:").trim().to_string());

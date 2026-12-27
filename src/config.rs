@@ -164,9 +164,14 @@ pub fn migrate(cfg: &mut Json) -> Vec<String> {
     added
 }
 
+/// The settings file's text; None only when there is no file yet.
+fn read_file(path: &Path) -> std::io::Result<Option<String>> {
+    match std::fs::read_to_string(path) { Ok(s) => Ok(Some(s)), Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None), Err(e) => Err(e) }
+}
+
 pub fn load(path: &Path) -> Json {
-    match std::fs::read_to_string(path) {
-        Ok(s) => match Json::parse(&s) {
+    match read_file(path) {
+        Ok(Some(s)) => match Json::parse(&s) {
             Ok(mut c) => {
                 let old_ver = c.get("config_version").s("0.0.1");
                 let added = migrate(&mut c);
@@ -188,7 +193,11 @@ pub fn load(path: &Path) -> Json {
                 std::process::exit(2);
             }
         },
-        Err(_) => { let mut d = Json::parse(DEFAULT).unwrap(); d.set("config_version", crate::VERSION); let _ = std::fs::write(path, d.pretty()); d }
+        Err(e) => {
+            eprintln!("ERROR: cannot read {}: {e}\nThe file was left unchanged. Close programs that have it open, save it as UTF-8 text if it was edited, and start IrisRS again.", path.display());
+            std::process::exit(2);
+        }
+        Ok(None) => { let mut d = Json::parse(DEFAULT).unwrap(); d.set("config_version", crate::VERSION); let _ = std::fs::write(path, d.pretty()); d }
     }
 }
 
@@ -212,6 +221,14 @@ pub fn redact(j: &mut Json) {
 }
 /// Public: put current secrets back into data that came from the browser (see restore_secrets).
 pub fn restore(imp: &mut Json, cur: &Json) { restore_secrets(imp, cur) }
+/// After restore: a user whose password is still the placeholder (renamed, or not on this server).
+/// Saving it would make ******** the real password.
+pub fn check_passwords(cfg: &Json) -> Result<(), String> {
+    match cfg.get("users").arr().iter().find(|u| u.get("password").str() == Some(REDACTED)) {
+        Some(u) => Err(format!("user \"{}\" has no password here, only the placeholder {REDACTED}: enter a password for this user (needed after renaming a user, or when the file was exported without passwords)", u.get("name").s(""))),
+        None => Ok(()),
+    }
+}
 /// Any URL still masked gets `password` (e.g. the camera login) filled in.
 pub fn fill_masked(j: &mut Json, password: &str) {
     match j { Json::Obj(m) => m.values_mut().for_each(|v| fill_masked(v, password)), Json::Arr(a) => a.iter_mut().for_each(|v| fill_masked(v, password)),
@@ -243,6 +260,7 @@ pub fn import(current: &Json, incoming: &Json, mode: &str) -> Result<(Json, Vec<
     if !matches!(imp, Json::Obj(_)) { return Err("not a configuration object".into()) }
     for c in imp.get("cameras").arr() { if c.get("short").s("").is_empty() { return Err("every camera needs a \"short\" name".into()) } }
     restore_secrets(&mut imp, current);
+    check_passwords(&imp)?;
     let mut notes = vec![];
     let mut out = if mode == "merge" {
         let mut o = current.clone();
@@ -320,6 +338,20 @@ pub fn role_of(u: &Json) -> Role {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test] fn only_a_missing_file_gives_defaults() {
+        let p = std::env::temp_dir().join(format!("irisrs_cfgtest_{}.json", crate::util::rand_hex(6)));
+        assert!(read_file(&p).unwrap().is_none());
+        std::fs::write(&p, b"{\"system_name\":\"Caf\xe9\"}").unwrap();
+        assert!(read_file(&p).is_err());
+        let _ = std::fs::remove_file(&p);
+    }
+    #[test] fn placeholder_never_becomes_a_password() {
+        let mut cur = Json::parse(DEFAULT).unwrap();
+        cur.set("users", Json::parse(r#"[{"name":"admin","password":"x","role":"admin"},{"name":"bob","password":"secret","role":"viewer"}]"#).unwrap());
+        let ex = export(&cur, false);
+        assert!(import(&cur, &ex, "replace").is_ok()); // both users known: passwords put back
+        for mode in ["replace", "merge"] { assert!(import(&Json::parse(DEFAULT).unwrap(), &ex, mode).unwrap_err().contains("bob")); }
+    }
     #[test] fn export_import_roundtrip() {
         let mut cur = Json::parse(DEFAULT).unwrap(); migrate(&mut cur); cur.set("cameras", Json::Arr(vec![camera_template().with("short", "demo").with("name", "Demo").with("url", "x")]));
         let ex = export(&cur, false);

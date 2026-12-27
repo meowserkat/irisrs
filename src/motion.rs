@@ -14,7 +14,6 @@ pub struct MotionDetector {
     min_pct: f32,
     make_ms: i64,
     motion_since: Option<i64>,
-    pub last_level: f32,
     pub last_bbox: Option<(f32, f32, f32, f32)>,
     pub last_zones: String,
     /// changed pixels per 4×4 block of the latest frame (reused between frames)
@@ -48,7 +47,7 @@ impl MotionDetector {
             sensitivity: cfg.get("sensitivity").f(60.0) as f32,
             min_pct: cfg.get("min_object_pct").f(1.0) as f32,
             make_ms: cfg.get("make_ms").i(500),
-            motion_since: None, last_level: 0.0, last_bbox: None, last_zones: String::new(), block_counts: vec![],
+            motion_since: None, last_bbox: None, last_zones: String::new(), block_counts: vec![],
         }
     }
 
@@ -82,7 +81,6 @@ impl MotionDetector {
             if pct >= self.min_pct { zones.push_str(&z.name) }
             best = best.max(pct);
         }
-        self.last_level = best;
         let bbox = if maxx >= minx && minx != usize::MAX { Some((minx as f32 / bw as f32, miny as f32 / bh as f32, (maxx - minx + 1) as f32 / bw as f32, (maxy - miny + 1) as f32 / bh as f32)) } else { None };
         self.last_bbox = bbox;
         let moving = !zones.is_empty() && best < 85.0; // >85% is a global light change, ignore

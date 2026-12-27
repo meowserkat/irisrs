@@ -104,7 +104,7 @@ fn run(args: Vec<String>) {
         db: db::Db::open(data.join("db")),
         cfg: crate::state::CfgCell::new(cfg), cfg_path, data,
         cams: RwLock::new(Default::default()), sessions: Mutex::new(Default::default()),
-        started: util::now(), hold_profile: 0.into(),
+        started: util::now(), unsaved: false.into(), hold_profile: 0.into(),
     });
     let _ = http::MAIL_LOG.set(app.db.dir.join("email.log")); // full conversation of the last emails (Maintenance → Log)
     if let Some(i) = args.iter().position(|a| a == "--export-config") {

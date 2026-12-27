@@ -145,6 +145,8 @@ fn run_export(app: &App, id: i64, start: i64, end: i64, clips: &[Json], mode: &s
                 txt += &format!("file '{}'\n", abs.replace('\\', "/").replace('\'', "'\\''"));
                 if start > cs { txt += &format!("inpoint {}\n", start - cs); }
                 if end < ce { txt += &format!("outpoint {}\n", end - cs); }
+                // the next recording started before this one stopped: leave out what both contain
+                else if let Some(cut) = c.get("cut").num() { txt += &format!("outpoint {cut}\n"); }
             }
             std::fs::write(&list, txt).map_err(|e| e.to_string())?;
             let rel = format!("{}_{}_to_{}.mp4", cam, util::fmt_stamp(start.max(mine[0].get("time").i(0))), util::fmt_stamp(end.min(mine.last().unwrap().get("end").i(0))));
@@ -153,17 +155,19 @@ fn run_export(app: &App, id: i64, start: i64, end: i64, clips: &[Json], mode: &s
             let mut ch = std::process::Command::new(app.ffmpeg()).args(["-v", "error", "-y", "-progress", "pipe:1", "-nostats", "-f", "concat", "-safe", "0", "-i"]).arg(&list)
                 .args(["-map", "0:v:0", "-map", "0:a?", "-c", "copy", "-movflags", "+faststart"]).arg(&out)
                 .stdin(std::process::Stdio::null()).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped()).spawn().map_err(|e| format!("ffmpeg: {e}"))?;
-            let stdout = ch.stdout.take(); let mut stderr = ch.stderr.take();
+            let stdout = ch.stdout.take(); let stderr = ch.stderr.take();
+            // read the errors at the same time: with nobody reading, ffmpeg stops as soon as the pipe is full
+            let errors = std::thread::spawn(move || { let mut b = vec![]; if let Some(mut e) = stderr { use std::io::Read; let _ = e.read_to_end(&mut b); } String::from_utf8_lossy(&b).into_owned() });
             *child_slot.lock().unwrap() = Some(ch);
             // ffmpeg reports "out_time_us=…" as it goes
             if let Some(so) = stdout { use std::io::BufRead; for line in std::io::BufReader::new(so).lines().map_while(Result::ok) {
                 if let Some(v) = line.strip_prefix("out_time_us=").or(line.strip_prefix("out_time_ms=")) { if let Ok(us) = v.trim().parse::<f64>() { set_pct((done_s + (us / 1e6).min(cam_s)) / total); } }
             } }
-            let mut err = String::new(); if let Some(e) = stderr.as_mut() { use std::io::Read; let _ = e.read_to_string(&mut err); }
+            let err = errors.join().unwrap_or_default();
             let status = child_slot.lock().unwrap().take().map(|mut c| c.wait());
             let _ = std::fs::remove_file(&list);
             if cancel.load(Ordering::Relaxed) { return Err("cancelled".into()) }
-            if !status.map(|s| s.map(|s| s.success()).unwrap_or(false)).unwrap_or(false) { return Err(format!("{cam}: {}", err.trim())) }
+            if !status.map(|s| s.map(|s| s.success()).unwrap_or(false)).unwrap_or(false) { return Err(format!("{cam}: {}", err.trim().lines().last().unwrap_or("ffmpeg failed"))) }
             done_s += cam_s; set_pct(done_s / total);
             for (ps, pe, o) in pieces { segs.push(seg(cam, &rel, ps, pe, o)); }
             outputs.push((out, rel));

@@ -71,6 +71,8 @@ pub struct App {
     pub sessions: Mutex<HashMap<String, Session>>,
     pub client: Client,
     pub started: i64,
+    /// the settings file is behind the settings in memory (last save failed)
+    pub unsaved: std::sync::atomic::AtomicBool,
     pub hold_profile: AtomicI64, // >0 = profile held (schedule ignored)
 }
 
@@ -95,7 +97,16 @@ impl App {
     /// Raw stored camera configuration (what the settings page edits).
     pub fn cam_cfg_raw(&self, short: &str) -> Option<Json> { self.cfg.read().unwrap().get("cameras").arr().iter().find(|c| c.get("short").str() == Some(short)).cloned() }
     pub fn cam(&self, short: &str) -> Option<Arc<CamState>> { self.cams.read().unwrap().get(short).cloned() }
-    pub fn save_cfg(&self) { let _ = crate::config::save(&self.cfg_path, &self.cfg.read().unwrap()); }
+    /// Write the settings file. A failure is logged and tried again every minute (services); the
+    /// returned text is for whoever made the change.
+    pub fn save_cfg(&self) -> Result<(), String> {
+        let r = crate::config::save(&self.cfg_path, &self.cfg.read().unwrap());
+        self.unsaved.store(r.is_err(), Ordering::Relaxed);
+        r.map_err(|e| {
+            self.log(2, "config", &format!("the settings could not be saved: {e}"));
+            format!("The change is active but could not be saved: {e}. IrisRS keeps trying; if it restarts first, the change is lost.")
+        })
+    }
     /// Resolve ffmpeg: configured path, then next to irisrs.exe (portable), then ./bin, then PATH.
     pub fn ffmpeg(&self) -> String { find_ffmpeg(&self.cfg.read().unwrap().get("ffmpeg").s("")) }
     /// <folder>/<camera>/<YYYY-MM-DD>/ for recordings, snapshots and alerts.
@@ -144,4 +155,17 @@ pub fn find_ffmpeg(configured: &str) -> String {
 }
 pub fn ffmpeg_works(path: &str) -> bool {
     std::process::Command::new(path).arg("-version").stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).status().map(|s| s.success()).unwrap_or(false)
+}
+
+#[cfg(test)]
+impl App {
+    /// An App with default settings that keeps everything in its own temporary folder.
+    pub fn for_test() -> (Arc<App>, PathBuf) {
+        let d = std::env::temp_dir().join(format!("irisrs_apptest_{}", util::rand_hex(6)));
+        std::fs::create_dir_all(&d).unwrap();
+        let mut cfg = Json::parse(crate::config::DEFAULT).unwrap(); crate::config::migrate(&mut cfg);
+        cfg.set("recordings_root", d.join("rec").to_string_lossy().to_string());
+        (Arc::new(App { cfg: CfgCell::new(cfg), cfg_path: d.join("irisrs.json"), db: Db::open(d.join("db")), data: d.clone(), cams: Default::default(), sessions: Default::default(),
+            client: Client { curl: "curl".into() }, started: util::now(), unsaved: false.into(), hold_profile: 0.into() }), d)
+    }
 }

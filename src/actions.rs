@@ -107,8 +107,8 @@ pub fn run_action(app: &Arc<App>, a: &Json, c: &Ctx) -> Result<(), String> {
             r.body = Some(Json::obj().with("deviceid", "").with("data", Json::obj().with("switch", a.get("state").s("on"))).dump().into_bytes());
             app.client.send(r)?;
         }
-        "shield" => { app.cfg.write().unwrap().set("shield", a.get("on").b(true)); app.save_cfg(); }
-        "profile" => { let p = a.get("profile").i(1); app.cfg.write().unwrap().set("profile", p); if a.get("hold").b(false) { app.hold_profile.store(p, std::sync::atomic::Ordering::Relaxed) } app.save_cfg(); }
+        "shield" => { app.cfg.write().unwrap().set("shield", a.get("on").b(true)); let _ = app.save_cfg(); }
+        "profile" => { let p = a.get("profile").i(1); app.cfg.write().unwrap().set("profile", p); if a.get("hold").b(false) { app.hold_profile.store(p, std::sync::atomic::Ordering::Relaxed) } let _ = app.save_cfg(); }
         "camera" => {
             let cam = if a.get("camera").is_null() { c.cam.clone() } else { x("camera") };
             let st = app.cam(&cam).ok_or("no such camera")?;

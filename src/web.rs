@@ -290,7 +290,7 @@ fn alert_video(app: &Arc<App>, r: &Request, auth: &Auth, id: i64) -> Response {
         let abs = std::path::absolute(c.get("path").s("")).map(|p| p.to_string_lossy().to_string()).unwrap_or(c.get("path").s(""));
         txt += &format!("file '{}'\n", abs.replace('\\', "/").replace('\'', "'\\''"));
         if s > cs { txt += &format!("inpoint {}\n", s - cs); }
-        if e < ce { txt += &format!("outpoint {}\n", e - cs); }
+        if e < ce { txt += &format!("outpoint {}\n", e - cs); } else if let Some(cut) = c.get("cut").num() { txt += &format!("outpoint {cut}\n"); }
     }
     let _ = std::fs::write(&list, txt);
     let ok = std::process::Command::new(app.ffmpeg()).args(["-v", "error", "-y", "-f", "concat", "-safe", "0", "-i"]).arg(&list)
@@ -314,13 +314,13 @@ fn route_more(app: &Arc<App>, r: Request, auth: &Auth, seg: &[&str]) -> Response
             if let Some(cam) = r.q("camera") {
                 if let Some(st) = app.cam(cam) {
                     for (k, c) in [("trigger", CamCmd::Trigger("http".into())), ("snapshot", CamCmd::Snapshot), ("manrec", CamCmd::RecToggle), ("reset", CamCmd::Reset)] { if r.query.contains_key(k) { st.send(c); msg.push(k) } }
-                    if let Some(e) = r.q("enable") { set_cam_field(app, cam, "enabled", Json::Bool(e == "1")); msg.push("enable") }
+                    if let Some(e) = r.q("enable") { if let Err(e) = set_cam_field(app, cam, "enabled", Json::Bool(e == "1")) { return Response::new(500, "text/plain; charset=utf-8", e) } msg.push("enable") }
                     if let Some(p) = r.q("pause") { st.paused_until.store(if p == "0" { 0 } else { util::now() + p.parse::<i64>().unwrap_or(-1).max(0) * 60 + if p == "-1" { 365 * 86400 } else { 0 } }, Ordering::Relaxed); msg.push("pause") }
                     if let Some(p) = r.q("profile") { st.override_profile.store(p.parse().unwrap_or(0), Ordering::Relaxed); msg.push("profile") }
                 } else { return Response::not_found() }
             }
-            if let Some(p) = r.q("profile") { if r.q("camera").is_none() { app.cfg.write().unwrap().set("profile", p.parse::<i64>().unwrap_or(1)); app.save_cfg(); msg.push("profile") } }
-            if let Some(s) = r.q("signal") { app.cfg.write().unwrap().set("shield", s != "0"); app.save_cfg(); msg.push("signal") }
+            if let Some(p) = r.q("profile") { if r.q("camera").is_none() { app.cfg.write().unwrap().set("profile", p.parse::<i64>().unwrap_or(1)); if let Err(e) = app.save_cfg() { return Response::new(500, "text/plain; charset=utf-8", e) } msg.push("profile") } }
+            if let Some(s) = r.q("signal") { app.cfg.write().unwrap().set("shield", s != "0"); if let Err(e) = app.save_cfg() { return Response::new(500, "text/plain; charset=utf-8", e) } msg.push("signal") }
             Response::text(&format!("ok {}", msg.join(",")))
         }
         ["api", "config", op] => {
@@ -339,7 +339,7 @@ fn route_more(app: &Arc<App>, r: Request, auth: &Auth, seg: &[&str]) -> Response
                     match crate::config::import(&app.cfg(), &inc, &mode) {
                         Ok((newc, notes)) => {
                             let bak = crate::config::backup(&app.cfg_path, &app.cfg(), "pre-import");
-                            *app.cfg.write().unwrap() = newc; app.save_cfg(); crate::sync_cameras(app);
+                            *app.cfg.write().unwrap() = newc; crate::sync_cameras(app); if let Err(e) = app.save_cfg() { return Response::new(500, "text/plain; charset=utf-8", e) }
                             app.log(0, "config", &format!("configuration imported ({mode}) by {}; backup {bak}", auth.user));
                             crate::security::audit(app, &auth.user, &r.peer, "config_import", &Json::obj().with("mode", mode.as_str()).with("backup", bak.as_str()));
                             Response::json(&Json::obj().with("result", "success").with("backup", bak).with("notes", notes))
@@ -354,7 +354,7 @@ fn route_more(app: &Arc<App>, r: Request, auth: &Auth, seg: &[&str]) -> Response
                     let txt = std::fs::read_to_string(app.cfg_path.with_file_name(&name)).unwrap_or_default();
                     let inc = match Json::parse(&txt) { Ok(j) => j, Err(e) => return Response::new(400, "text/plain", format!("backup is not valid JSON: {e}")) };
                     match crate::config::import(&app.cfg(), &inc, "replace") {
-                        Ok((newc, _)) => { let bak = crate::config::backup(&app.cfg_path, &app.cfg(), "pre-restore"); *app.cfg.write().unwrap() = newc; app.save_cfg(); crate::sync_cameras(app);
+                        Ok((newc, _)) => { let bak = crate::config::backup(&app.cfg_path, &app.cfg(), "pre-restore"); *app.cfg.write().unwrap() = newc; crate::sync_cameras(app); if let Err(e) = app.save_cfg() { return Response::new(500, "text/plain; charset=utf-8", e) }
                             crate::security::audit(app, &auth.user, &r.peer, "config_restore", &Json::obj().with("from", name.as_str()));
                             Response::json(&Json::obj().with("result", "success").with("backup", bak)) }
                         Err(e) => Response::new(400, "text/plain", e),
@@ -373,7 +373,7 @@ fn route_more(app: &Arc<App>, r: Request, auth: &Auth, seg: &[&str]) -> Response
             if r.method == "POST" {
                 match Json::parse_request(&String::from_utf8_lossy(&r.body)) {
                     Ok(c) if c.get("users").arr().iter().all(|u| role_of(u) != Role::Admin) => Response::new(400, "text/plain", "at least one user must have the Administrator role"),
-                    Ok(mut c) if c.get("cameras").arr().iter().all(|c| !c.get("short").s("").is_empty()) => { crate::config::restore(&mut c, &app.cfg()); crate::config::backup(&app.cfg_path, &app.cfg(), "pre-edit"); *app.cfg.write().unwrap() = c; app.save_cfg(); keep_own_session(app, &r, &auth.user); crate::sync_cameras(app); app.log(0, "config", &format!("configuration updated by {}", auth.user)); Response::text("saved") }
+                    Ok(mut c) if c.get("cameras").arr().iter().all(|c| !c.get("short").s("").is_empty()) => { crate::config::restore(&mut c, &app.cfg()); if let Err(e) = crate::config::check_passwords(&c) { return Response::new(400, "text/plain", e) } crate::config::backup(&app.cfg_path, &app.cfg(), "pre-edit"); *app.cfg.write().unwrap() = c; keep_own_session(app, &r, &auth.user); crate::sync_cameras(app); if let Err(e) = app.save_cfg() { return Response::new(500, "text/plain; charset=utf-8", e) } app.log(0, "config", &format!("configuration updated by {}", auth.user)); Response::text("saved") }
                     Ok(_) => Response::new(400, "text/plain", "every camera needs a short name"),
                     Err(e) => Response::new(400, "text/plain", format!("invalid JSON: {e}")),
                 }
@@ -527,10 +527,10 @@ fn serve_clip(app: &App, r: &Request, auth: &Auth, id: i64) -> Response {
     resp
 }
 
-fn set_cam_field(app: &App, cam: &str, key: &str, v: Json) {
+fn set_cam_field(app: &App, cam: &str, key: &str, v: Json) -> Result<(), String> {
     let mut cfg = app.cfg.write().unwrap();
     if let Json::Obj(m) = &mut *cfg { if let Some(Json::Arr(cs)) = m.get_mut("cameras") { for c in cs.iter_mut() { if c.get("short").s("") == cam { c.set(key, v.clone()); } } } }
-    drop(cfg); app.save_cfg();
+    drop(cfg); app.save_cfg()
 }
 
 fn ok(data: impl Into<Json>) -> Json { Json::obj().with("result", "success").with("data", data.into()) }
@@ -596,7 +596,7 @@ pub fn json_cmd(app: &Arc<App>, r: &Request, b: &Json) -> Json {
     macro_rules! need_admin { ($e:expr) => { if a.admin { $e } else { fail("admin required") } } }
     const READ_ONLY: &[&str] = &["svcstatus", "timestatus", "soundlist", "rtmpstatus", "recdays", "fsbrowse", "campresets", "presetfill", "camget", "recsearch", "exportjobs", "timeline", "layouts", "status", "camlist", "alertlist", "cliplist", "objects", "plates", "log", "dbreport", "alarmlist", "health", "stats", "audit", "bookmarks", "cases"];
     if !READ_ONLY.contains(&cmd.as_str()) || (cmd == "status" && (!b.get("signal").is_null() || !b.get("profile").is_null())) || cmd == "search" {
-        let mut d = b.clone(); if let Json::Obj(m) = &mut d { m.remove("session"); m.remove("response"); m.remove("pw"); m.remove("pass"); } crate::config::redact(&mut d);
+        let mut d = b.clone(); if let Json::Obj(m) = &mut d { m.remove("session"); m.remove("response"); for k in ["pw", "pass", "key", "cert", "pfx", "data"] { m.remove(k); } } crate::config::redact(&mut d);
         crate::security::audit(app, &a.user, &r.peer, &cmd, &d);
     }
     if a.role < cmd_role(&cmd, b) { return fail("your user role does not allow this") }
@@ -605,8 +605,8 @@ pub fn json_cmd(app: &Arc<App>, r: &Request, b: &Json) -> Json {
         "maps" => ok(app.cfg().get("maps").clone()),
         "status" => {
             if a.admin {
-                if let Some(s) = b.get("signal").num() { app.cfg.write().unwrap().set("shield", s != 0.0); app.save_cfg(); }
-                if let Some(p) = b.get("profile").num() { app.cfg.write().unwrap().set("profile", p as i64); if b.get("hold").b(false) { app.hold_profile.store(p as i64, Ordering::Relaxed) } else { app.hold_profile.store(0, Ordering::Relaxed) } app.save_cfg(); }
+                if let Some(s) = b.get("signal").num() { app.cfg.write().unwrap().set("shield", s != 0.0); if let Err(e) = app.save_cfg() { return fail(&e) } }
+                if let Some(p) = b.get("profile").num() { app.cfg.write().unwrap().set("profile", p as i64); if b.get("hold").b(false) { app.hold_profile.store(p as i64, Ordering::Relaxed) } else { app.hold_profile.store(0, Ordering::Relaxed) } if let Err(e) = app.save_cfg() { return fail(&e) } }
             }
             let load = std::fs::read_to_string("/proc/loadavg").ok().and_then(|s| s.split_whitespace().next().map(String::from)).unwrap_or_default();
             ok(Json::obj().with("signal", if app.shield() { "1" } else { "0" }).with("profile", app.profile()).with("lock", app.hold_profile.load(Ordering::Relaxed) > 0)
@@ -640,7 +640,7 @@ pub fn json_cmd(app: &Arc<App>, r: &Request, b: &Json) -> Json {
         }
         "camconfig" => need_admin!({
             let cam = b.get("camera").s(""); let Some(st) = app.cam(&cam) else { return fail("no such camera") };
-            if let Some(v) = b.get("enable").num() { set_cam_field(app, &cam, "enabled", Json::Bool(v != 0.0)); }
+            if let Some(v) = b.get("enable").num() { if let Err(e) = set_cam_field(app, &cam, "enabled", Json::Bool(v != 0.0)) { return fail(&e) } }
             if let Some(v) = b.get("pause").num() { st.paused_until.store(if v == 0.0 { 0 } else if v < 0.0 { util::now() + 365 * 86400 } else { util::now() + v as i64 }, Ordering::Relaxed); }
             if b.get("reset").b(false) { st.send(CamCmd::Reset); }
             if let Some(v) = b.get("manrec").num() { st.send(if v != 0.0 { CamCmd::RecStart } else { CamCmd::RecStop }); }
@@ -677,7 +677,7 @@ pub fn json_cmd(app: &Arc<App>, r: &Request, b: &Json) -> Json {
         }
         "delclip" | "delalert" => need_admin!({
             let id = b.get("id").i(0);
-            if cmd == "delclip" { if let Some(c) = app.db.clips.get(id) { let _ = std::fs::remove_file(c.get("path").s("")); } app.db.clips.delete(id); } else { app.db.alerts.delete(id); }
+            if cmd == "delclip" { if let Some(c) = app.db.clips.get(id) { if let Err(e) = crate::services::remove_video(&c.get("path").s("")) { return fail(&format!("the file could not be deleted: {e}")) } } app.db.clips.delete(id); } else { app.db.alerts.delete(id); }
             ok(Json::Null)
         }),
         "objects" => { let cams = cam_filter(app, b); let (s, e) = time_filter(b); let label = b.get("label").s("");
@@ -704,7 +704,7 @@ pub fn json_cmd(app: &Arc<App>, r: &Request, b: &Json) -> Json {
         }
         "log" => ok(app.db.log.query(|_| true, b.get("limit").i(300) as usize).into_iter().map(|mut e| { crate::config::redact(&mut e); let m = crate::util::mask_creds(&e.get("msg").s("")); e.set("msg", m); e }).collect::<Vec<_>>()),
         "sysconfig" => need_admin!({
-            if let Some(v) = b.get("schedule").num() { let mut c = app.cfg.write().unwrap(); let mut s = c.get("schedule").clone(); s.set("enabled", v != 0.0); c.set("schedule", s); drop(c); app.save_cfg(); }
+            if let Some(v) = b.get("schedule").num() { let mut c = app.cfg.write().unwrap(); let mut s = c.get("schedule").clone(); s.set("enabled", v != 0.0); c.set("schedule", s); drop(c); if let Err(e) = app.save_cfg() { return fail(&e) } }
             let c = app.cfg(); ok(Json::obj().with("schedule", c.get("schedule").get("enabled").b(false)).with("shield", c.get("shield").b(true)).with("profile", c.get("profile").i(1)).with("ai", c.get("ai").get("provider").s("")))
         }),
         "testaction" => need_admin!({
@@ -818,7 +818,7 @@ fn json_cmd_more(app: &Arc<App>, r: &Request, b: &Json, a: &Auth, cmd: &str) -> 
             let mut ls: Vec<Json> = cfg.get("layouts").arr().iter().filter(|l| l.get("name").s("") != name).cloned().collect();
             if b.get("op").s("save") == "save" { ls.push(Json::obj().with("name", name.as_str()).with("pattern", b.get("pattern").s("4")).with("tiles", b.get("tiles").clone()).with("user", a.user.as_str())); }
             ls.sort_by_key(|l| l.get("name").s(""));
-            cfg.set("layouts", ls.clone()); drop(cfg); app.save_cfg();
+            cfg.set("layouts", ls.clone()); drop(cfg); if let Err(e) = app.save_cfg() { return fail(&e) }
             ok(ls)
         }),
         "recsearch" => {
@@ -838,7 +838,7 @@ fn json_cmd_more(app: &Arc<App>, r: &Request, b: &Json, a: &Auth, cmd: &str) -> 
         "exportcancel" | "exportdelete" if !a.admin && app.db.clips.get(b.get("id").i(-1)).map(|c| c.get("user").s("") != a.user).unwrap_or(true) => fail("only an administrator or the user who made this export can do that"),
         "exportcancel" => { let id = b.get("id").i(-1); if crate::recordings::cancel(id) { ok("cancelling") } else { fail("this export is not running") } }
         "exportdelete" => match crate::recordings::delete(app, b.get("id").i(-1)) { Ok(()) => { app.log(0, "export", &format!("export {} deleted by {}", b.get("id").i(-1), a.user)); ok(Json::Null) } Err(e) => fail(&e) },
-        "exportkeep" => need_admin!({ let h = b.get("hours").i(12).clamp(0, 24 * 365); { let mut c = app.cfg.write().unwrap(); c.set("exports_keep_hours", h); } app.save_cfg(); crate::recordings::prune(app); ok(h) }),
+        "exportkeep" => need_admin!({ let h = b.get("hours").i(12).clamp(0, 24 * 365); { let mut c = app.cfg.write().unwrap(); c.set("exports_keep_hours", h); } if let Err(e) = app.save_cfg() { return fail(&e) } crate::recordings::prune(app); ok(h) }),
         "storagecfg" => need_admin!({
             // get / set the recordings root, per-area folders (blank = inside the root), limits and chunk length
             let writable = |p: &str| -> Result<(), String> { let test = std::path::Path::new(p).join(".irisrs-write-test"); std::fs::create_dir_all(p).and_then(|_| std::fs::write(&test, b"ok")).map(|_| { let _ = std::fs::remove_file(&test); }).map_err(|e| format!("cannot write to {p}: {e}")) };
@@ -863,7 +863,7 @@ fn json_cmd_more(app: &Arc<App>, r: &Request, b: &Json, a: &Auth, cmd: &str) -> 
                 if !b.get("disk_guard").is_null() { let dg = b.get("disk_guard"); cfg.set("disk_guard", Json::obj().with("enabled", dg.get("enabled").b(true)).with("min_free_pct", dg.get("min_free_pct").f(10.0).clamp(1.0, 90.0))); }
                 if let Some(m) = b.get("chunk_minutes").num() { let mut r = cfg.get("recording").clone(); r.set("chunk_minutes", m.clamp(1.0, 1440.0)); cfg.set("recording", r); }
                 crate::config::backup(&app.cfg_path, &app.cfg(), "pre-edit");
-                *app.cfg.write().unwrap() = cfg; app.save_cfg();
+                *app.cfg.write().unwrap() = cfg; if let Err(e) = app.save_cfg() { return fail(&e) }
             }
             let c = app.cfg();
             let mut paths = Json::obj();
@@ -899,7 +899,7 @@ fn json_cmd_more(app: &Arc<App>, r: &Request, b: &Json, a: &Auth, cmd: &str) -> 
         }),
         "lpvinfo" => need_admin!({
             // AXIS License Plate Verifier receiver: URL to paste into the camera, key, activity
-            if b.get("op").s("") == "newkey" { { let mut c = app.cfg.write().unwrap(); let mut l = c.get("lpv").clone(); l.set("token", util::rand_hex(16)); c.set("lpv", l); } app.save_cfg(); }
+            if b.get("op").s("") == "newkey" { { let mut c = app.cfg.write().unwrap(); let mut l = c.get("lpv").clone(); l.set("token", util::rand_hex(16)); c.set("lpv", l); } if let Err(e) = app.save_cfg() { return fail(&e) } }
             let c = app.cfg(); let port = c.get("web").get("port").i(8081);
             let ip = crate::discovery::local_ipv4().map(|i| i.to_string()).unwrap_or("<this-pc-ip>".into());
             let token = c.get("lpv").get("token").s("");
@@ -1017,7 +1017,7 @@ fn json_cmd_tools(app: &Arc<App>, r: &Request, b: &Json, a: &Auth, cmd: &str) ->
                 if on && !c.get("rtmp").get("server").s("").starts_with("rtmp") { return fail("set the RTMP server address on the camera's Streaming tab first") }
                 let mut r = c.get("rtmp").clone(); if r.is_null() { r = Json::obj(); } r.set("enabled", on); c.set("rtmp", r); found = true; } }
             if !found { return fail("no such camera") }
-            cfg.set("cameras", Json::Arr(cams)); drop(cfg); app.save_cfg();
+            cfg.set("cameras", Json::Arr(cams)); drop(cfg); if let Err(e) = app.save_cfg() { return fail(&e) }
             app.log(0, "config", &format!("RTMP streaming for {short} {} by {}", if on { "on" } else { "off" }, a.user)); ok(Json::Null)
         }),
         "rtmpstatus" => ok(crate::rtmp::status()),
@@ -1055,7 +1055,7 @@ fn json_cmd_tools(app: &Arc<App>, r: &Request, b: &Json, a: &Auth, cmd: &str) ->
                     l.set("name", name.as_str()); list.retain(|x| x.get("name").s("") != name); list.push(l);
                 }
             }
-            cfg.set("rtmp_layouts", Json::Arr(list)); drop(cfg); app.save_cfg();
+            cfg.set("rtmp_layouts", Json::Arr(list)); drop(cfg); if let Err(e) = app.save_cfg() { return fail(&e) }
             app.log(0, "config", &format!("layout stream {name}: {op} by {}", a.user));
             let mut out = app.cfg().get("rtmp_layouts").clone(); crate::config::redact(&mut out); ok(out)
         }),
@@ -1096,7 +1096,7 @@ fn json_cmd_tools(app: &Arc<App>, r: &Request, b: &Json, a: &Auth, cmd: &str) ->
                         { let mut g = app.cfg.write().unwrap(); let mut cams = g.get("cameras").arr().to_vec();
                           for cam in cams.iter_mut() { if cam.get("short").s("") == short { let mut h = cam.get("hardware").clone(); h.set("rotation", 0); h.set("camera_rotation", rot); cam.set("hardware", h); } }
                           g.set("cameras", Json::Arr(cams)); }
-                        app.save_cfg(); if let Some(s) = app.cam(&short) { s.send(CamCmd::Reset); }
+                        if let Some(s) = app.cam(&short) { s.send(CamCmd::Reset); } if let Err(e) = app.save_cfg() { return fail(&e) }
                         app.log(0, &short, &format!("picture rotated {rot}° in the camera"));
                         ok(Json::obj().with("rotation", rot))
                     }
@@ -1109,7 +1109,7 @@ fn json_cmd_tools(app: &Arc<App>, r: &Request, b: &Json, a: &Auth, cmd: &str) ->
             None => fail("no such camera"),
         }),
         "camidentity" => need_admin!(match app.cam_cfg(&b.get("camera").s("")) { Some(c) => match crate::discovery::device_identity(app, &c) {
-            Ok(id) => { let short = b.get("camera").s(""); let mut cfg = (*app.cfg()).clone(); if let Json::Obj(m) = &mut cfg { if let Some(Json::Arr(cs)) = m.get_mut("cameras") { for x in cs.iter_mut() { if x.get("short").s("") == short { x.set("identity", id.clone()); } } } } *app.cfg.write().unwrap() = cfg; app.save_cfg(); ok(id) }
+            Ok(id) => { let short = b.get("camera").s(""); let mut cfg = (*app.cfg()).clone(); if let Json::Obj(m) = &mut cfg { if let Some(Json::Arr(cs)) = m.get_mut("cameras") { for x in cs.iter_mut() { if x.get("short").s("") == short { x.set("identity", id.clone()); } } } } *app.cfg.write().unwrap() = cfg; if let Err(e) = app.save_cfg() { return fail(&e) } ok(id) }
             Err(e) => fail(&e) }, None => fail("no such camera") }),
         "camencoders" => need_admin!(match app.cam_cfg(&b.get("camera").s("")) { Some(c) => match crate::discovery::encoder_configs(app, &c) { Ok(v) => ok(v), Err(e) => fail(&e) }, None => fail("no such camera") }),
         "camencoderset" => need_admin!(match app.cam_cfg(&b.get("camera").s("")) { Some(c) => match crate::discovery::set_encoder(app, &c, &b.get("token").s(""), b.get("values")) {
@@ -1211,7 +1211,7 @@ fn json_cmd_tools(app: &Arc<App>, r: &Request, b: &Json, a: &Auth, cmd: &str) ->
                 }}}
             }
             crate::config::backup(&app.cfg_path, &app.cfg(), "pre-edit");
-            *app.cfg.write().unwrap() = cfg; app.save_cfg(); crate::sync_cameras(app);
+            *app.cfg.write().unwrap() = cfg; crate::sync_cameras(app); if let Err(e) = app.save_cfg() { return fail(&e) }
             if reconnect { if let Some(st) = app.cam(&short) { st.send(CamCmd::Reset); } app.log(0, &short, "connection settings changed — reconnecting"); }
             app.log(0, "config", &format!("camera {short} {} by {}", if is_add { "added" } else { "updated" }, a.user));
             ok(app.cam_cfg(&short).map(|mut c| { crate::config::redact(&mut c); c }))
@@ -1227,7 +1227,7 @@ fn json_cmd_tools(app: &Arc<App>, r: &Request, b: &Json, a: &Auth, cmd: &str) ->
             if let Json::Obj(m) = &mut groups { m.retain(|_, v| !v.s("").trim().is_empty()); }
             cfg.set("groups", groups);
             crate::config::backup(&app.cfg_path, &app.cfg(), "pre-edit");
-            *app.cfg.write().unwrap() = cfg; app.save_cfg(); crate::sync_cameras(app);
+            *app.cfg.write().unwrap() = cfg; crate::sync_cameras(app); if let Err(e) = app.save_cfg() { return fail(&e) }
             app.log(0, "config", &format!("camera {short} deleted by {} (recordings kept)", a.user));
             ok(Json::Null)
         }),
@@ -1263,4 +1263,66 @@ fn axis_time(app: &App, short: &str) -> Json {
         Err(e) => return fail(&util::mask_creds(&e)),
     } }
     fail(&format!("camera did not accept the NTP setting ({last}) — set it by hand: camera web page → System → Date and time → NTP server {me}"))
+}
+
+#[cfg(test)]
+mod audit_tests {
+    use super::*;
+    #[test] fn audit_log_has_no_keys_and_stays_small() {
+        let (app, d) = App::for_test();
+        let req = Request { method: "POST".into(), path: "/json".into(), query: [("user".to_string(), "admin".to_string()), ("pw".to_string(), "admin".to_string())].into(), headers: Default::default(), body: vec![], peer: "10.0.0.9:5".into(), tls: true };
+        json_cmd(&app, &req, &Json::obj().with("cmd", "tlsupload").with("cert", "CERT").with("key", "PRIVATE").with("pfx", "").with("password", "pfxpass"));
+        json_cmd(&app, &req, &Json::obj().with("cmd", "x".repeat(100_000)).with("text", "é".repeat(100_000)));
+        let rows = app.db.audit.all();
+        assert_eq!(rows.len(), 2);
+        for secret in ["PRIVATE", "CERT", "pfxpass"] { assert!(!rows[0].dump().contains(secret)); }
+        assert!(rows[1].dump().len() < 8192);
+        drop(app); let _ = std::fs::remove_dir_all(d);
+    }
+}
+
+#[cfg(test)]
+mod access_tests {
+    use super::*;
+    fn user(role: Role, cams: &str) -> Auth { Auth { user: "u".into(), role, admin: role == Role::Admin, cams: cams.into() } }
+    #[test] fn roles() {
+        let j = Json::obj();
+        for c in ["status", "camlist", "alertlist"] { assert_eq!(cmd_role(c, &j), Role::Viewer, "{c}"); }
+        for c in ["cliplist", "recexport", "case", "search", "platelist"] { assert_eq!(cmd_role(c, &j), Role::Reviewer, "{c}"); }
+        for c in ["delclip", "delalert", "camupdate", "camdelete", "tlsupload", "audit", "log", "ptz", "storagecfg", "something new"] { assert_eq!(cmd_role(c, &j), Role::Admin, "{c}"); }
+        assert_eq!(cmd_role("platelist", &Json::obj().with("op", "add")), Role::Admin);
+        assert_eq!(path_role(&["image", "cam"]), Role::Viewer);
+        assert_eq!(path_role(&["clip", "1"]), Role::Reviewer);
+        for p in [&["api", "config"][..], &["export", "audit.txt"], &["admin"], &["something new"]] { assert_eq!(path_role(p), Role::Admin, "{p:?}"); }
+    }
+    #[test] fn cameras() {
+        let (app, d) = App::for_test();
+        let a = user(Role::Reviewer, "front, yard");
+        assert!(can_see(&a, "front") && can_see(&a, "yard") && !can_see(&a, "front_door") && !can_see(&a, "") && can_see(&user(Role::Viewer, "*"), "any"));
+        assert!(can_see_clip(&a, &Json::parse(r#"{"camera":"yard"}"#).unwrap()));
+        assert!(!can_see_clip(&a, &Json::parse(r#"{"type":"export","cameras":["yard","gate"]}"#).unwrap()));
+        let mine = app.db.clips.insert(Json::obj().with("camera", "front")); let other = app.db.clips.insert(Json::obj().with("camera", "gate"));
+        let case = |ids: &[i64]| Json::obj().with("owner", "x").with("items", Json::Arr(ids.iter().map(|i| Json::obj().with("kind", "clip").with("id", *i)).collect()));
+        assert!(can_see_case(&app, &a, &case(&[mine])) && !can_see_case(&app, &a, &case(&[mine, other])) && !can_see_case(&app, &a, &case(&[])));
+        drop(app); let _ = std::fs::remove_dir_all(d);
+    }
+    #[test] fn a_viewer_cannot_delete_and_failed_saves_are_reported() {
+        let (app, d) = App::for_test();
+        { let mut c = app.cfg.write().unwrap(); let mut us = c.get("users").arr().to_vec(); us.push(Json::parse(r#"{"name":"view","password":"v","role":"viewer","cameras":"*"}"#).unwrap()); c.set("users", us); }
+        let run = |u: &str, p: &str, b: Json| json_cmd(&app, &Request { method: "POST".into(), path: "/json".into(), query: [("user".to_string(), u.to_string()), ("pw".to_string(), p.to_string())].into(), headers: Default::default(), body: vec![], peer: "10.0.0.8:5".into(), tls: true }, &b);
+        let id = app.db.clips.insert(Json::obj().with("camera", "front").with("path", d.join("gone.mp4").to_string_lossy().to_string()));
+        let del = Json::obj().with("cmd", "delclip").with("id", id);
+        assert_eq!(run("view", "v", del.clone()).get("result").s(""), "fail");
+        assert!(app.db.clips.get(id).is_some());
+        assert_eq!(run("admin", "admin", del).get("result").s(""), "success");
+        assert!(app.db.clips.get(id).is_none());
+        std::fs::create_dir(&app.cfg_path).unwrap(); // a folder in the way: saving fails
+        let keep = Json::obj().with("cmd", "exportkeep").with("hours", 5);
+        assert!(run("admin", "admin", keep.clone()).dump().contains("could not be saved"));
+        std::fs::remove_dir(&app.cfg_path).unwrap();
+        crate::services::retry_saves(&app);
+        assert!(std::fs::read_to_string(&app.cfg_path).unwrap().contains("\"exports_keep_hours\": 5"));
+        assert_eq!(run("admin", "admin", keep).get("result").s(""), "success");
+        drop(app); let _ = std::fs::remove_dir_all(d);
+    }
 }
