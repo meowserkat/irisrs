@@ -14,14 +14,13 @@ use std::sync::mpsc::{channel, RecvTimeoutError};
 use std::sync::Arc;
 use std::time::Duration;
 
-fn enc(s: &str) -> String { s.bytes().map(|b| if b.is_ascii_alphanumeric() || b"-._~".contains(&b) { (b as char).to_string() } else { format!("%{:02X}", b) }).collect() }
 
 /// Resolve (main, analysis) stream URLs. `type: "axis"` builds VAPIX RTSP URLs from host/user/pass.
 pub fn stream_urls(cfg: &Json) -> (String, String) {
     let url = cfg.get("url").s(""); let sub = cfg.get("sub_url").s("");
     if cfg.get("type").s("") == "axis" && url.is_empty() {
         let host = cfg.get("host").s("192.168.0.90");
-        let cred = if cfg.get("user").s("").is_empty() { String::new() } else { format!("{}:{}@", enc(&cfg.get("user").s("")), enc(&cfg.get("pass").s(""))) };
+        let cred = if cfg.get("user").s("").is_empty() { String::new() } else { format!("{}:{}@", crate::util::url_encode(&cfg.get("user").s("")), crate::util::url_encode(&cfg.get("pass").s(""))) };
         let port = cfg.get("rtsp_port").i(554);
         let ch = cfg.get("channel").i(1);
         // Axis sends sound only when asked: record it with the recording stream when "Record audio" is on

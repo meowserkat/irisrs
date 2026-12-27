@@ -27,8 +27,7 @@ pub const DEFAULT: &str = r#"{
     "regions": "us",
     "mmc": true,
     "min_confidence": 0.5,
-    "vehicle_color_fallback": true,
-    "embedding_url": ""
+    "vehicle_color_fallback": true
   },
   "lpr": { "dedupe_seconds": 60, "fuzzy_merge": 1, "save_images": true },
   "lpv": { "enabled": true, "token": "", "accept_updates": true, "trigger": true },

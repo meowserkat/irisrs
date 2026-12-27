@@ -5,6 +5,19 @@ Every release lists **Added**, **Changed**, **Fixed** and **Known limitations** 
 
 ---
 
+## 0.0.59
+
+### Fixed
+- **Large exports had no SHA-256 hash.** Files over 512 MB had an empty value in `manifest.csv`. Every file now has one. If a file can't be read for it, the export fails with a message.
+
+### Changed
+- Removed unused code: the old `package.sh`, the library-copy job on GitHub, and the `embedding_url` setting, which did nothing.
+
+### Known limitations
+- Cancel takes effect only after the hash of the current file is finished, which can take a while for very large files.
+
+---
+
 ## 0.0.58
 
 ### Security fixes

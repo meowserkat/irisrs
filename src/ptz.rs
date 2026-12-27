@@ -3,9 +3,6 @@
 use crate::state::App;
 use crate::util;
 
-#[allow(dead_code)]
-pub const COMMANDS: &[&str] = &["left", "right", "up", "down", "upleft", "upright", "downleft", "downright", "zoomin", "zoomout", "stop", "home", "preset1..20", "setpreset1..20", "focusnear", "focusfar", "irisopen", "irisclose"];
-
 pub fn command(app: &App, cam: &str, cmd: &str) -> Result<String, String> {
     let c = app.cam_cfg(cam).ok_or("no such camera")?;
     let p = c.get("ptz");

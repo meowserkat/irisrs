@@ -169,10 +169,9 @@ pub fn presets() -> Json {
         p("generic", "Other / custom URL", "rtsp://{user}:{pass}@{host}:{port}/", "", "none", "Type the stream address from the camera's manual."),
     ])
 }
-fn enc(s: &str) -> String { s.bytes().map(|b| if b.is_ascii_alphanumeric() || b"-._~".contains(&b) { (b as char).to_string() } else { format!("%{:02X}", b) }).collect() }
 pub fn fill_preset(tpl: &str, user: &str, pass: &str, host: &str, port: i64, ch: i64) -> String {
     let t = if user.is_empty() { tpl.replace("{user}:{pass}@", "") } else { tpl.to_string() };
-    t.replace("{user}", &enc(user)).replace("{pass}", &enc(pass)).replace("{host}", host).replace("{port}", &port.to_string()).replace("{ch}", &ch.to_string())
+    t.replace("{user}", &crate::util::url_encode(user)).replace("{pass}", &crate::util::url_encode(pass)).replace("{host}", host).replace("{port}", &port.to_string()).replace("{ch}", &ch.to_string())
 }
 
 // ------------------------------------------------------------------ ONVIF stream lookup
@@ -215,7 +214,7 @@ pub fn onvif_streams(app: &App, host_or_xaddr: &str, user: &str, pass: &str) -> 
         let Ok(su) = soap_call(app, &media, user, pass, &body) else { continue };
         let Some(uri) = xml_texts(&su, "Uri").into_iter().next().map(|u| unescape(&u)) else { continue };
         // put credentials into the URL so ffmpeg can authenticate
-        let uri = if !user.is_empty() && !uri.contains('@') { uri.replacen("://", &format!("://{}:{}@", enc_cred(user), enc_cred(pass)), 1) } else { uri };
+        let uri = if !user.is_empty() && !uri.contains('@') { uri.replacen("://", &format!("://{}:{}@", crate::util::url_encode(user), crate::util::url_encode(pass)), 1) } else { uri };
         let enc_token = xml_attrs(seg, "VideoEncoderConfiguration", "token").into_iter().next().unwrap_or_default();
         streams.push(Json::obj().with("enc_token", enc_token).with("token", tok.as_str()).with("name", names.get(i).cloned().unwrap_or_default()).with("width", w).with("height", h).with("encoding", enc).with("fps", fps).with("url", uri));
     }
@@ -229,7 +228,6 @@ pub fn onvif_streams(app: &App, host_or_xaddr: &str, user: &str, pass: &str) -> 
         .with("serial", xml_texts(&info, "SerialNumber").first().cloned().unwrap_or_default()).with("ptz", ptz.is_some()).with("ptz_url", ptz).with("profile_token", tokens.first().cloned().unwrap_or_default())
         .with("streams", streams).with("main", main).with("sub", sub).with("device_service", dev).with("brand_guess", guess_brand(&Json::obj().with("manufacturer", mfr).with("model", model).with("onvif", true))))
 }
-fn enc_cred(s: &str) -> String { enc(s) }
 
 // ------------------------------------------------------------------ per-camera ONVIF management
 /// ONVIF device-service URL and credentials for a configured camera.
