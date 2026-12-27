@@ -1,0 +1,34 @@
+# Resolves IrisRS's crate dependencies and stores them (cargo vendor) on the irisrs-vendor
+# branch, so IrisRS can be built without internet access to crates.io.
+name: IrisRS vendor crates
+on:
+  # run by hand from the Actions tab after the dependencies in Cargo.toml change
+  workflow_dispatch:
+permissions:
+  contents: write
+jobs:
+  vendor:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Vendor
+        run: |
+          rustup default stable
+          grep -q '^rustls' Cargo.toml || {
+            cargo add rustls --no-default-features -F ring,std,tls12
+            cargo add rustls-pemfile
+            cargo add rcgen --no-default-features -F crypto,pem,ring
+            cargo add p12-keystore
+          }
+          cat Cargo.toml
+          cargo generate-lockfile
+          mkdir -p .cargo
+          cargo vendor --versioned-dirs vendor > .cargo/config.toml
+          cargo build --release --offline || true
+          du -sh vendor
+      - name: Push to irisrs-vendor
+        run: |
+          git config user.name github-actions; git config user.email github-actions@users.noreply.github.com
+          mkdir ../out && cp -r vendor Cargo.lock Cargo.toml .cargo ../out/
+          git checkout --orphan vtmp && git rm -rf -q . && git clean -qfdx && rm -rf .github
+          cp -r ../out/. . && git add -A && git commit -q -m "vendored crates" && git push -f origin vtmp:irisrs-vendor

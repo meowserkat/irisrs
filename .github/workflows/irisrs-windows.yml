@@ -1,0 +1,206 @@
+# Builds the IrisRS Windows setup program (IrisRS-Setup-<version>.exe) on every change:
+# compiles irisrs.exe, runs the tests, bundles ffmpeg + curl, packs it with NSIS, test-installs it
+# on the runner (service must start and answer HTTP/HTTPS, upgrade in place, uninstall), then
+# publishes it as a GitHub release:
+#   - irisrs-v<version>  that version, with its section of CHANGELOG.md as the release notes
+#   - irisrs-latest      always the newest build, with fixed file names, so this link never changes:
+#     https://github.com/<owner>/<repo>/releases/download/irisrs-latest/IrisRS-Setup.exe
+name: IrisRS Windows installer
+on:
+  push:
+    branches: [main]
+  # pull requests: build and test only, nothing is published
+  pull_request:
+  workflow_dispatch:
+permissions:
+  contents: write
+# one build at a time per branch; a newer push replaces a build that is still waiting
+concurrency:
+  group: irisrs-windows-${{ github.ref }}
+  cancel-in-progress: false
+jobs:
+  build:
+    runs-on: windows-latest
+    defaults: { run: { shell: pwsh } }
+    steps:
+      - uses: actions/checkout@v5
+      - name: Version
+        id: v
+        run: |
+          $v = (Select-String -Path Cargo.toml -Pattern '^version = "(.*)"').Matches[0].Groups[1].Value
+          "version=$v" >> $env:GITHUB_OUTPUT
+      - name: Build irisrs.exe
+        run: |
+          rustup default stable
+          cargo build --release
+          cargo test --release
+          .\target\release\irisrs.exe --version
+      - name: Bundle ffmpeg and curl
+        env: { GH_TOKEN: '${{ github.token }}' }
+        run: |
+          New-Item -ItemType Directory -Force stage, dl | Out-Null
+          # newest stable static build (e.g. ffmpeg-n7.1-latest-win64-gpl-7.1.zip), else the master build
+          $assets = (gh release view latest -R BtbN/FFmpeg-Builds --json assets | ConvertFrom-Json).assets.name
+          $name = $assets | Where-Object { $_ -match '^ffmpeg-n[0-9.]+-latest-win64-gpl-[0-9.]+\.zip$' } | Sort-Object -Descending | Select-Object -First 1
+          if (-not $name) { $name = 'ffmpeg-master-latest-win64-gpl.zip' }
+          "ffmpeg build: $name"
+          curl.exe -fsSL -o dl/ffmpeg.zip "https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/$name"
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          Expand-Archive dl/ffmpeg.zip dl/ffmpeg
+          $ff = Get-ChildItem dl/ffmpeg -Recurse -Filter ffmpeg.exe | Select-Object -First 1
+          Copy-Item $ff.FullName stage/ffmpeg.exe
+          $lic = Get-ChildItem dl/ffmpeg -Recurse -Filter LICENSE.txt | Select-Object -First 1
+          if ($lic) { Copy-Item $lic.FullName stage/LICENSE-ffmpeg.txt } else { "ffmpeg is licensed under the GPL. See https://ffmpeg.org/legal.html" | Out-File stage/LICENSE-ffmpeg.txt }
+          curl.exe -fsSL -o dl/curl.zip "https://curl.se/windows/latest.cgi?p=win64-mingw.zip"
+          Expand-Archive dl/curl.zip dl/curl
+          Copy-Item (Get-ChildItem dl/curl -Recurse -Filter curl.exe | Select-Object -First 1).FullName stage/curl.exe
+          $ca = Get-ChildItem dl/curl -Recurse -Filter curl-ca-bundle.crt | Select-Object -First 1
+          if ($ca) { Copy-Item $ca.FullName stage/curl-ca-bundle.crt } else { curl.exe -fsSL -o stage/curl-ca-bundle.crt https://curl.se/ca/cacert.pem; if ($LASTEXITCODE -ne 0) { exit 1 } }
+          stage/curl.exe --version | Select-Object -First 1
+          Copy-Item target/release/irisrs.exe, README.md, CHANGELOG.md stage/
+          stage/ffmpeg.exe -version | Select-Object -First 1
+          Get-ChildItem stage
+      - name: Build setup program
+        run: |
+          $mk = "${env:ProgramFiles(x86)}\NSIS\makensis.exe"
+          if (-not (Test-Path $mk)) { choco install nsis -y --no-progress; $mk = "${env:ProgramFiles(x86)}\NSIS\makensis.exe" }
+          & $mk /V2 "/DVERSION=${{ steps.v.outputs.version }}" "/DSTAGE=$PWD\stage" installer/irisrs.nsi
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          Move-Item "installer/IrisRS-Setup-${{ steps.v.outputs.version }}.exe" .
+          Get-Item IrisRS-Setup-*.exe
+      - name: Test install, service, web interface, uninstall
+        run: |
+          $p = Start-Process -Wait -PassThru ".\IrisRS-Setup-${{ steps.v.outputs.version }}.exe" -ArgumentList '/S'
+          "installer exit: $($p.ExitCode)"
+          Start-Sleep 15
+          sc.exe qc IrisRS
+          sc.exe query IrisRS
+          if (-not ((sc.exe query IrisRS) -match 'RUNNING')) { Get-Content C:\ProgramData\IrisRS\data\*.log -ErrorAction SilentlyContinue; exit 1 }
+          $ok = $false
+          for ($i = 0; $i -lt 20 -and -not $ok; $i++) { try { $r = Invoke-WebRequest -UseBasicParsing http://localhost:8081/ -TimeoutSec 5; $ok = $true; "web interface: HTTP $($r.StatusCode)" } catch { if ($_.Exception.Response) { $ok = $true; "web interface answered: $($_.Exception.Response.StatusCode)" } else { Start-Sleep 3 } } }
+          if (-not $ok) { exit 1 }
+          # HTTPS with the self-signed certificate, and plain http:// browsers redirected to it
+          $r = Invoke-WebRequest -UseBasicParsing https://localhost:8081/ -SkipCertificateCheck -TimeoutSec 10; "https: HTTP $($r.StatusCode)"
+          $code = curl.exe -s -o NUL -w "%{http_code} %{redirect_url}" -H "Accept: text/html" http://localhost:8081/; "http browser: $code"
+          if (-not $code.StartsWith('301 https://')) { exit 1 }
+          Get-ChildItem C:\ProgramData\IrisRS\data\tls
+          Get-ChildItem C:\ProgramData\IrisRS
+          # upgrade over the running install (the case that failed in 0.0.52)
+          $p = Start-Process -Wait -PassThru ".\IrisRS-Setup-${{ steps.v.outputs.version }}.exe" -ArgumentList '/S'
+          "upgrade installer exit: $($p.ExitCode)"
+          Start-Sleep 12
+          sc.exe query IrisRS
+          if (-not ((sc.exe query IrisRS) -match 'RUNNING')) { "service not running after upgrade"; exit 1 }
+          try { Invoke-WebRequest -UseBasicParsing http://localhost:8081/ -TimeoutSec 10 | Out-Null; "web interface after upgrade: OK" } catch { if (-not $_.Exception.Response) { exit 1 } }
+          # stop/start through Windows like a reboot would
+          sc.exe stop IrisRS; Start-Sleep 5; sc.exe query IrisRS; sc.exe start IrisRS; Start-Sleep 8
+          if (-not ((sc.exe query IrisRS) -match 'RUNNING')) { exit 1 }
+          if (Get-Process ffmpeg -ErrorAction SilentlyContinue) { "ffmpeg running (cameras configured?)" }
+          Start-Process -Wait "C:\Program Files\IrisRS\uninstall.exe" -ArgumentList '/S', '_?=C:\Program Files\IrisRS'
+          Start-Sleep 3
+          if ((sc.exe query IrisRS) -match 'RUNNING') { "service still present after uninstall"; exit 1 }
+          "uninstall OK"
+          exit 0
+      - name: Test service in an old \irisrs folder (access is locked down)
+        run: |
+          $exe = 'C:\irisrs\irisrs.exe'; $pd = 'C:\ProgramData\IrisRS'
+          function Fail($m) { "FAILED: $m"; exit 1 }
+          function Remove-Service { & $exe --uninstall-service; Start-Sleep 3 }
+          function Service-Config { (sc.exe qc IrisRS | Select-String 'BINARY_PATH_NAME').Line }
+          Remove-Item -Recurse -Force $pd, C:\irisrs -ErrorAction SilentlyContinue
+          New-Item -ItemType Directory -Force C:\irisrs\sub | Out-Null
+          Copy-Item stage\* C:\irisrs
+          '{"system_name":"old"}' | Out-File -Encoding ascii C:\irisrs\irisrs.json
+          'x' | Out-File C:\irisrs\sub\file.txt
+          icacls C:\irisrs\sub\file.txt /grant '*S-1-1-0:F' | Out-Null
+          icacls C:\irisrs
+
+          "--- settings made by the person installing are taken over, and the folder is locked"
+          & $exe --install-service "$pd\irisrs.json"
+          if ($LASTEXITCODE -ne 0) { Fail 'install' }
+          Start-Sleep 8
+          if (-not ((sc.exe query IrisRS) -match 'RUNNING')) { Fail 'service not running' }
+          if ((Service-Config) -notlike '*C:\irisrs\irisrs.json*') { Service-Config; Fail 'old settings not used' }
+          $me = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+          $allowed = 'S-1-5-18', 'S-1-5-32-544', $me
+          foreach ($p in 'C:\irisrs', $exe, 'C:\irisrs\ffmpeg.exe', 'C:\irisrs\irisrs.json', 'C:\irisrs\sub\file.txt') {
+            $sids = (Get-Acl -LiteralPath $p).GetAccessRules($true, $true, [Security.Principal.SecurityIdentifier]).IdentityReference.Value | Sort-Object -Unique
+            "$p : $($sids -join ', ')"
+            if (-not $sids -or ($sids | Where-Object { $_ -notin $allowed })) { Fail "others have access to $p" }
+          }
+          Remove-Service
+
+          "--- settings made by another Windows user are not taken over"
+          icacls C:\irisrs\irisrs.json /setowner Guest | Out-Null
+          & $exe --install-service "$pd\irisrs.json"
+          if ((Service-Config) -like '*C:\irisrs\irisrs.json*') { Service-Config; Fail "another user's settings were used" }
+          if ((Test-Path C:\irisrs\irisrs.json) -or -not (Test-Path C:\irisrs\irisrs.other-user.json)) { Fail "another user's settings were not set aside" }
+          Remove-Service
+
+          "--- a shared folder is not locked, only warned about"
+          New-Item -ItemType Directory -Force C:\shared | Out-Null
+          $before = (Get-Acl C:\shared).Sddl
+          $out = & $exe --install-service C:\shared\settings.json | Out-String; $out
+          if ((Service-Config) -notlike '*C:\shared\settings.json*') { Service-Config; Fail 'the settings file asked for was not used' }
+          if ($out -notmatch 'WARNING') { Fail 'no warning for a shared folder' }
+          if ((Get-Acl C:\shared).Sddl -ne $before) { Fail 'shared folder was changed' }
+          Remove-Service
+          Remove-Item -Recurse -Force C:\irisrs, C:\shared, $pd -ErrorAction SilentlyContinue
+          exit 0
+      - name: Portable zip (no installer, run irisrs.exe from any folder)
+        run: |
+          $v = "${{ steps.v.outputs.version }}"
+          Compress-Archive -Path stage\* -DestinationPath "IrisRS-Portable-$v.zip" -Force
+          Get-Item IrisRS-Portable-*.zip
+      - uses: actions/upload-artifact@v4
+        with:
+          name: IrisRS-Setup-${{ steps.v.outputs.version }}
+          path: |
+            IrisRS-Setup-*.exe
+            IrisRS-Portable-*.zip
+      - name: Release notes from CHANGELOG.md
+        if: github.event_name != 'pull_request'
+        run: |
+          $v = "${{ steps.v.outputs.version }}"
+          $lines = Get-Content CHANGELOG.md
+          $start = [array]::IndexOf($lines, "## $v")
+          $section = @()
+          if ($start -ge 0) { for ($i = $start + 1; $i -lt $lines.Count -and -not $lines[$i].StartsWith('## '); $i++) { $section += $lines[$i] } }
+          $repo = "${{ github.repository }}"
+          $head = @(
+            "## Install",
+            "1. Download **IrisRS-Setup-$v.exe** below and double-click it. If Windows SmartScreen appears, click **More info → Run anyway**.",
+            "2. When it finishes, open **https://localhost:8081/** and log in as **admin** / **admin**, then change the password.",
+            "",
+            "Upgrading: run the new setup program over the old one. Settings, cameras and recordings are kept.",
+            "No installer wanted? Use **IrisRS-Portable-$v.zip**: extract it anywhere and run ``irisrs.exe``.",
+            "",
+            "Newest version, always: https://github.com/$repo/releases/download/irisrs-latest/IrisRS-Setup.exe",
+            "",
+            "## What's new in $v")
+          ($head + $section) -join "`n" | Out-File -Encoding utf8 notes.md
+          Get-Content notes.md | Select-Object -First 30
+      - name: Publish release
+        if: github.event_name != 'pull_request'
+        env: { GH_TOKEN: '${{ github.token }}' }
+        run: |
+          $v = "${{ steps.v.outputs.version }}"
+          gh release delete "irisrs-v$v" --yes --cleanup-tag 2>$null
+          gh release create "irisrs-v$v" "IrisRS-Setup-$v.exe" "IrisRS-Portable-$v.zip" --target "${{ github.sha }}" --title "IrisRS $v" --notes-file notes.md --latest=false
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          # rolling "latest" release with fixed file names: the download link in the README never changes
+          Copy-Item "IrisRS-Setup-$v.exe" IrisRS-Setup.exe; Copy-Item "IrisRS-Portable-$v.zip" IrisRS-Portable.zip
+          gh release delete irisrs-latest --yes --cleanup-tag 2>$null
+          gh release create irisrs-latest IrisRS-Setup.exe IrisRS-Portable.zip --target "${{ github.sha }}" --title "IrisRS (latest: $v)" --notes-file notes.md --latest=false
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+      - name: Store installer on the irisrs-builds branch
+        if: github.event_name != 'pull_request'
+        run: |
+          $v = "${{ steps.v.outputs.version }}"
+          git config user.name "github-actions"; git config user.email "github-actions@users.noreply.github.com"
+          git fetch origin irisrs-builds 2>$null
+          New-Item -ItemType Directory -Force ..\out | Out-Null; Copy-Item "IrisRS-Setup-$v.exe" ..\out\
+          git checkout --orphan builds-tmp; git rm -rf -q .
+          Copy-Item "..\out\IrisRS-Setup-$v.exe" .
+          git add "IrisRS-Setup-$v.exe"; git commit -q -m "IrisRS $v installer"
+          git push -f origin builds-tmp:irisrs-builds

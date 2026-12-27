@@ -1,5 +1,7 @@
 # IrisRS handoff
 
+> Moved to `meowserkat/irisrs`. The project is now the repository root; any `irisrs/` paths and `claude-projects` references below are from before the move.
+
 State of `irisrs/` at version **0.0.57** (`main`, checked at commit `6820030`).
 User guide and settings: [README.md](README.md). Every change since 0.0.1: [CHANGELOG.md](CHANGELOG.md).
 

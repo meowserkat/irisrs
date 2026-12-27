@@ -10,7 +10,7 @@ Reolink, Uniview, Hanwha, Tapo and more).
 
 ## Install (Windows 10, 11 or Windows Server)
 
-1. **Download** the installer: **[IrisRS-Setup.exe](https://github.com/meowserkat/claude-projects/releases/download/irisrs-latest/IrisRS-Setup.exe)**
+1. **Download** the installer: **[IrisRS-Setup.exe](https://github.com/meowserkat/irisrs/releases/download/irisrs-latest/IrisRS-Setup.exe)**
    (this link always gives the newest version).
 2. **Double-click** `IrisRS-Setup.exe` and click through it.
    If Windows shows "Windows protected your PC", click **More info → Run anyway** (the installer is not code-signed).
@@ -50,9 +50,9 @@ The **Log** and **Audit** pages have an **Export to text file** button.
 
 ## Upgrade
 
-Download the newest [IrisRS-Setup.exe](https://github.com/meowserkat/claude-projects/releases/download/irisrs-latest/IrisRS-Setup.exe)
+Download the newest [IrisRS-Setup.exe](https://github.com/meowserkat/irisrs/releases/download/irisrs-latest/IrisRS-Setup.exe)
 and run it over the old version. Your settings, cameras, users and recordings are kept.
-Every version and its release notes are on the [Releases page](https://github.com/meowserkat/claude-projects/releases?q=irisrs).
+Every version and its release notes are on the [Releases page](https://github.com/meowserkat/irisrs/releases?q=irisrs).
 
 ## Uninstall
 
@@ -73,7 +73,7 @@ To store recordings on a NAS, use a network path such as `\\nas\cctv`, not a map
 
 ## Portable version (no installer)
 
-Download [IrisRS-Portable.zip](https://github.com/meowserkat/claude-projects/releases/download/irisrs-latest/IrisRS-Portable.zip),
+Download [IrisRS-Portable.zip](https://github.com/meowserkat/irisrs/releases/download/irisrs-latest/IrisRS-Portable.zip),
 extract it to any folder (or a USB stick), and double-click `irisrs.exe`, then open <https://localhost:8081/>.
 Settings are kept next to it; recordings go to `C:\irisrs_recordings` unless you choose another folder.
 It runs only while its window is open. Only one copy of IrisRS runs at a time.
@@ -104,7 +104,6 @@ It runs only while its window is open. Only one copy of IrisRS runs at a time.
 You only need this to change the code. Install [Rust](https://rustup.rs), then:
 
 ```
-cd irisrs
 cargo build --release
 target\release\irisrs.exe
 ```

@@ -3,3 +3,4 @@
 irisrs.json
 irisrs.json.*
 *.tmp
+/vendor
