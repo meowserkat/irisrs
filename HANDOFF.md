@@ -9,16 +9,14 @@ User guide and settings: [README.md](README.md). Every change since 0.0.1: [CHAN
 
 - 0.0.57 is merged and published (PR 26). No IrisRS pull requests are open, and nothing in `irisrs/` on `main` has changed since.
 - At this commit it builds and all 19 unit tests pass on Linux. GitHub's Windows run for the 0.0.57 merge also passed: build, install, upgrade, uninstall and service-folder locking.
+- On 2026-12-27 Anthony checked 0.0.57 on the real server with real cameras and reported that everything passed: version and login, recording, playback and export, the user roles, and one Axis detection rule (`/axis/event`) found by searching "person".
 - Working: live layouts with timeline scrub-back, continuous and motion recording, search and export with a synchronized player, ONVIF and Axis setup from IP + login, PTZ, plate log, object detection, natural-language search, alarms and cases, notifications, RTMP output, live audio, HTTPS, three user roles, Windows service and installer.
 
 **Not proven on real equipment**
 
 | Area | Tested with |
 | --- | --- |
-| 0.0.57 login and role fixes | Linux only |
-| 0.0.57 as a whole | No real cameras |
 | AXIS License Plate Verifier receiver | Axis's documented format; Anthony's current camera can't run the app |
-| Camera detections (`/axis/event`) | Simulated messages. One real camera event raised an alert on 0.0.46; 0.0.47 then fixed the image-message crash, and a full retest was never reported |
 | CodeProject.AI | Fake server in tests. The real one (2.9.5 with the plate module) was running on Anthony's server; results were never reported |
 | Email through smtp2go | Fake mail server; delivery was never confirmed |
 
@@ -41,15 +39,14 @@ User guide and settings: [README.md](README.md). Every change since 0.0.1: [CHAN
 3. Merging to `main` publishes the installer and portable zip, and updates the `irisrs-latest` download.
 
 **Careful**
-- Any push to `main` that touches `irisrs/` republishes the current version, even for a documentation change such as this file.
+- Any push to `main` republishes the current version, even for a documentation change such as this file.
 - The old `add-irisrs` branch was deleted on 2026-12-25 (last commit `dff877b`, all in `main`). Only `main` publishes. Start new branches from `main`. `irisrs-vendor.yml` is run by hand from the Actions tab.
 - `irisrs.zip` (built by `package.sh`) was the delivery format up to 0.0.50. The installer and portable zip replaced it from 0.0.51, though the project instructions still describe the old zip.
 
 ## Next steps
 
 **Do first**
-1. Update the server to 0.0.57, log in again and change `admin`/`admin` if it is still set. If cameras use the Axis receiver, create a new key and paste the new addresses into them.
-2. On the real server, check recording, playback, each role and one Axis detection rule, then search "person".
+1. On the real server, test what is still in the "Not proven" table and in use there: email delivery and CodeProject.AI.
 
 **Known gaps**
 - New installs start with `admin`/`admin`; only a warning asks for a change.
