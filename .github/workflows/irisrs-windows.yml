@@ -193,14 +193,3 @@ jobs:
           gh release delete irisrs-latest --yes --cleanup-tag 2>$null
           gh release create irisrs-latest IrisRS-Setup.exe IrisRS-Portable.zip --target "${{ github.sha }}" --title "IrisRS (latest: $v)" --notes-file notes.md --latest=false
           if ($LASTEXITCODE -ne 0) { exit 1 }
-      - name: Store installer on the irisrs-builds branch
-        if: github.event_name != 'pull_request'
-        run: |
-          $v = "${{ steps.v.outputs.version }}"
-          git config user.name "github-actions"; git config user.email "github-actions@users.noreply.github.com"
-          git fetch origin irisrs-builds 2>$null
-          New-Item -ItemType Directory -Force ..\out | Out-Null; Copy-Item "IrisRS-Setup-$v.exe" ..\out\
-          git checkout --orphan builds-tmp; git rm -rf -q .
-          Copy-Item "..\out\IrisRS-Setup-$v.exe" .
-          git add "IrisRS-Setup-$v.exe"; git commit -q -m "IrisRS $v installer"
-          git push -f origin builds-tmp:irisrs-builds
