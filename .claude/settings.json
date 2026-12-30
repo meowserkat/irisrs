@@ -1,0 +1,16 @@
+{
+  "hooks": {
+    "Stop": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "timeout": 120,
+            "statusMessage": "Checking that IrisRS compiles",
+            "command": "grep -q '\"stop_hook_active\": *true' && exit 0; cd \"$CLAUDE_PROJECT_DIR\" || exit 0; [ -n \"$(git status --porcelain -- src Cargo.toml)\" ] || exit 0; out=$(cargo check --tests --quiet 2>&1) || { echo \"IrisRS does not compile:\" >&2; echo \"$out\" | head -60 >&2; exit 2; }"
+          }
+        ]
+      }
+    ]
+  }
+}

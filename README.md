@@ -109,7 +109,7 @@ target\release\irisrs.exe
 ```
 
 ffmpeg must be next to `irisrs.exe`, on the PATH, or downloaded with `irisrs --install-ffmpeg`.
-Pull requests are built and tested on Windows. Every push to `main` builds, tests and publishes the installer automatically
+Pull requests are built and tested on Windows. Every push to `main` builds and tests too, and publishes the installer when the version is new
 (`.github/workflows/irisrs-windows.yml`).
 
 Command line (administrator): `irisrs.exe --install-service [irisrs.json]`, `--uninstall-service`,

@@ -1,7 +1,8 @@
 # Builds the IrisRS Windows setup program (IrisRS-Setup-<version>.exe) on every change:
 # compiles irisrs.exe, runs the tests, bundles ffmpeg + curl, packs it with NSIS, test-installs it
 # on the runner (service must start and answer HTTP/HTTPS, upgrade in place, uninstall), then
-# publishes it as a GitHub release:
+# publishes it as a GitHub release. A push never replaces a version that is already published; to do
+# that on purpose, start this workflow by hand (Actions tab, "Run workflow", branch main):
 #   - irisrs-v<version>  that version, with its section of CHANGELOG.md as the release notes
 #   - irisrs-latest      always the newest build, with fixed file names, so this link never changes:
 #     https://github.com/<owner>/<repo>/releases/download/irisrs-latest/IrisRS-Setup.exe
@@ -185,6 +186,11 @@ jobs:
         env: { GH_TOKEN: '${{ github.token }}' }
         run: |
           $v = "${{ steps.v.outputs.version }}"
+          if ("${{ github.event_name }}" -eq "push") {
+            $tags = gh release list --limit 1000 --json tagName --jq '.[].tagName'
+            if ($LASTEXITCODE -ne 0) { exit 1 }
+            if ($tags -contains "irisrs-v$v") { "::warning::IrisRS $v is already published: nothing was replaced. For a new release, raise the version in Cargo.toml."; exit 0 }
+          }
           gh release delete "irisrs-v$v" --yes --cleanup-tag 2>$null
           gh release create "irisrs-v$v" "IrisRS-Setup-$v.exe" "IrisRS-Portable-$v.zip" --target "${{ github.sha }}" --title "IrisRS $v" --notes-file notes.md --latest=false
           if ($LASTEXITCODE -ne 0) { exit 1 }

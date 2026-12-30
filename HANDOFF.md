@@ -45,8 +45,11 @@ User guide and settings: [README.md](README.md). Every change since 0.0.1: [CHAN
 2. Open a pull request. Windows builds and tests it without publishing.
 3. Merging to `main` publishes the installer and portable zip, and updates the `irisrs-latest` download.
 
+In Claude Code, `/release` goes through these steps.
+
 **Careful**
-- Any push to `main` rebuilds and replaces the files of the current version, even for a documentation change such as this file. Put `[skip ci]` in the merge commit message to avoid that, and bump the version for every code change.
+- A push to `main` publishes only a version that is not out yet. Code merged without a new version is not released; the build then shows a warning. To replace a published version on purpose, or to finish a release that failed halfway, start the build by hand from the Actions tab on `main`.
+- `cargo audit` checks the libraries every Monday (`audit.yml`). GitHub stops such timed jobs after 60 days without activity in a public repository.
 - Start new branches from `main`; only `main` publishes.
 
 ## Next steps
@@ -77,6 +80,8 @@ Paths are relative to the repository root.
 | Path | What it is |
 | --- | --- |
 | `.github/workflows/irisrs-windows.yml` | Windows build, install tests and release |
+| `.github/workflows/audit.yml` | Weekly check of the libraries for known security problems |
+| `CLAUDE.md`, `.claude/settings.json`, `.claude/skills/release/SKILL.md` | Rules, compile check and `/release` for Claude Code |
 | `HANDOFF.md` | This file |
 | `README.md`, `CHANGELOG.md` | User guide, release notes |
 | `Cargo.toml`, `Cargo.lock`, `.cargo/config.toml`, `.gitignore` | Build settings |
