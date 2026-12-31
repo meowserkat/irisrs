@@ -146,7 +146,24 @@ jobs:
           if ($out -notmatch 'WARNING') { Fail 'no warning for a shared folder' }
           if ((Get-Acl C:\shared).Sddl -ne $before) { Fail 'shared folder was changed' }
           Remove-Service
-          Remove-Item -Recurse -Force C:\irisrs, C:\shared, $pd -ErrorAction SilentlyContinue
+
+          "--- a settings folder that is a link is refused"
+          Remove-Item -Recurse -Force $pd, C:\irisrs\irisrs*.json -ErrorAction SilentlyContinue
+          New-Item -ItemType Directory -Force C:\planted | Out-Null
+          New-Item -ItemType Junction -Path $pd -Target C:\planted | Out-Null
+          $out = & $exe --install-service "$pd\irisrs.json" 2>&1 | Out-String; $code = $LASTEXITCODE; $out
+          if ($code -eq 0 -or $out -notmatch 'is a link') { Fail 'a link was accepted as the settings folder' }
+          sc.exe query IrisRS | Out-Null
+          if ($LASTEXITCODE -eq 0) { Fail 'the service was installed anyway' }
+          (Get-Item $pd).Delete()
+
+          "--- a folder above that others can rename gives a warning"
+          New-Item -ItemType Directory -Force C:\tools2\irisrs | Out-Null
+          icacls C:\tools2 /grant '*S-1-5-11:(OI)(CI)M' | Out-Null
+          $out = & $exe --install-service C:\tools2\irisrs\irisrs.json | Out-String; $out
+          if ($out -notmatch 'rename or replace C:\\tools2') { Fail 'no warning for the folder above' }
+          Remove-Service
+          Remove-Item -Recurse -Force C:\irisrs, C:\shared, C:\planted, C:\tools2, $pd -ErrorAction SilentlyContinue
           exit 0
       - name: Portable zip (no installer, run irisrs.exe from any folder)
         run: |

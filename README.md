@@ -16,7 +16,9 @@ Reolink, Uniview, Hanwha, Tapo and more).
    If Windows shows "Windows protected your PC", click **More info → Run anyway** (the installer is not code-signed).
 3. **Open** <https://localhost:8081/> in your browser. Your browser warns about the certificate the
    first time: click **Advanced → Continue**. Log in as **admin** with password **admin**.
-4. **Change the admin password** in System settings → Users. A red bar reminds you until you do.
+   This first login only works on the server itself.
+4. **Change the admin password** in System settings → Users. Until you do, nobody can log in from
+   another computer.
 
 That's it. IrisRS runs in the background as a Windows service, starts automatically with Windows
 (even when nobody is logged in), and restarts itself if it ever stops. ffmpeg and everything else it
@@ -89,13 +91,15 @@ It runs only while its window is open. Only one copy of IrisRS runs at a time.
 
 ## Security notes
 
-- Change the default **admin / admin** login straight away, and give other people their own users
+- The default **admin / admin** login only works on the server itself. Change it straight away, and give other people their own users
   (each with a role, and optionally limited to some cameras or to your local network).
 - If you install the service from your own folder, use one with `irisrs` in its name, such as `C:\irisrs`. Installing
   the service then blocks other Windows users from opening or changing it.
 - Ten wrong passwords from one address block that address for 10 minutes.
 - The web interface uses HTTPS. To get rid of the browser warning, upload a certificate for the server's name
   in System settings → General → HTTPS.
+- Behind a reverse proxy or tunnel, don't use "No login needed on the local network" or "Local network only". IrisRS
+  recognises visitors that come through a proxy by headers such as `X-Forwarded-For`, but not every proxy adds them.
 - Don't forward port 8081 from your router to the internet. For remote viewing, use a VPN
   (for example WireGuard or Tailscale).
 

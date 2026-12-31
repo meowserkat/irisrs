@@ -134,11 +134,18 @@ pub fn install(cfg_path: &std::path::Path) -> Result<String, String> {
             }
         }
     }
-    if exists {
-        // upgrade: keep using the settings file the existing service uses (cameras, users, database stay)
-        if let Some(old) = existing_config() { if old.is_file() && old != cfg && !cfg.is_file() { cfg = old; } }
-        stop_and_wait();
+    // upgrade: keep using the settings file the existing service uses (cameras, users, database stay)
+    if exists { if let Some(old) = existing_config() { if old.is_file() && old != cfg && !cfg.is_file() { cfg = old; } } }
+    for d in service_folders(&exe, &cfg) {
+        // locking a link doesn't lock the folder it points to: whoever made the link could still change what the service runs
+        if let Some(l) = d.ancestors().last().and_then(|top| crate::util::find_link(&d, top)) {
+            let m = format!("{} is a link to another folder, which another Windows user may be able to change. Use the real folder instead, or remove the link and install again.", l.display());
+            // an upgrade goes on: refusing it would leave the cameras unrecorded
+            if exists { notes += &format!("\nWARNING: {m}"); } else { return Err(m) }
+        }
+        if let Some(p) = exposed_parent(&d) { notes += &format!("\nWARNING: other Windows users may be able to rename or replace {p}, and with it {}, which the service runs from. Move IrisRS to a folder directly on the drive, such as C:\\irisrs, and install the service again.", d.display()); }
     }
+    if exists { stop_and_wait(); }
     // the service runs with full system rights: no other Windows user may change its program or settings
     for d in service_folders(&exe, &cfg) { if let Err(e) = lock_folder(&d) { notes += &format!("\nWARNING: {e}"); } }
     let port = crate::config::load(&cfg).get("web").get("port").i(8081);
@@ -228,6 +235,22 @@ fn lock_folder(dir: &std::path::Path) -> Result<(), String> {
     }
 }
 
+/// First folder above `dir` that a Windows user other than an administrator or the person installing can
+/// rename or replace, which moves `dir` aside however well it is locked itself. Every user may usually do
+/// that with a folder made directly on a drive, such as C:\tools. The drive itself can't be renamed.
+fn exposed_parent(dir: &std::path::Path) -> Option<String> {
+    const SCRIPT: &str = "$ErrorActionPreference='Stop'; $sid=[Security.Principal.SecurityIdentifier]; \
+        $ok='S-1-5-18','S-1-5-32-544','S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464',[Security.Principal.WindowsIdentity]::GetCurrent().User.Value; \
+        $p=[IO.Directory]::GetParent($env:IRISRS_DIR); \
+        while($p){ $n=$p.FullName; try { $a=[IO.Directory]::GetAccessControl($n); \
+        $mask=0x100C0040; if($p.Parent){ $mask=$mask -bor 0x10000 }; \
+        $bad=$ok -notcontains $a.GetOwner($sid).Value; \
+        foreach($r in $a.GetAccessRules($true,$true,$sid)){ if($r.AccessControlType -eq 'Allow' -and -not ([int]$r.PropagationFlags -band 2) -and ([int]$r.FileSystemRights -band $mask) -and $ok -notcontains $r.IdentityReference.Value){ $bad=$true } } } catch { $bad=$true }; \
+        if($bad){ [Console]::Out.Write($n); break }; $p=$p.Parent }";
+    let o = std::process::Command::new(system32("WindowsPowerShell\\v1.0\\powershell.exe")).args(["-NoProfile", "-NonInteractive", "-Command", SCRIPT]).env("IRISRS_DIR", dir).output();
+    match o { Ok(o) if o.status.success() => Some(String::from_utf8_lossy(&o.stdout).trim().to_string()).filter(|s| !s.is_empty()), _ => Some("the folders above it (they could not be checked)".into()) }
+}
+
 /// Does this file belong to an administrator, Windows itself or the person installing?
 fn owned_by_installer(p: &std::path::Path) -> bool {
     // .NET directly instead of Get-Acl: that needs a module Windows PowerShell can't load when it is started from PowerShell 7
@@ -284,6 +307,22 @@ mod tests {
         assert!(is_own_folder(Path::new("/data/IrisRS-Portable")));
         assert!(!is_own_folder(Path::new("/")));
         assert!(!is_own_folder(Path::new("/shared")));
+    }
+    #[cfg(windows)]
+    #[test]
+    fn folders_above_that_others_can_replace() {
+        assert_eq!(exposed_parent(&system32("drivers")), None);
+        let d = std::env::temp_dir().join(format!("irisrs_parent_{}", crate::util::rand_hex(6))); let sub = d.join("tools").join("irisrs"); std::fs::create_dir_all(&sub).unwrap();
+        let run = |a: &[&str]| assert!(std::process::Command::new(system32("icacls.exe")).arg(d.join("tools")).args(a).output().unwrap().status.success());
+        let tools = d.join("tools").to_string_lossy().to_string();
+        assert_ne!(exposed_parent(&sub), Some(tools.clone()));
+        run(&["/grant", "*S-1-5-11:(OI)(CI)(IO)M"]); assert_ne!(exposed_parent(&sub), Some(tools.clone())); // for new files only
+        run(&["/grant", "*S-1-5-11:(OI)(CI)M"]); assert_eq!(exposed_parent(&sub), Some(tools));
+        // a link is found, also above the folder and with a \ at the end
+        let l = d.join("link"); assert!(std::process::Command::new("cmd").args(["/c", "mklink", "/J"]).arg(&l).arg(d.join("tools")).output().unwrap().status.success());
+        for p in [l.clone(), l.join("irisrs"), std::path::PathBuf::from(format!("{}\\", l.display()))] { assert_eq!(crate::util::find_link(&p, &d), Some(l.clone())); }
+        assert_eq!(crate::util::find_link(&sub, &d), None);
+        std::fs::remove_dir(&l).unwrap(); let _ = std::fs::remove_dir_all(d);
     }
     #[test]
     fn folders_of_the_service() {

@@ -30,7 +30,7 @@ VIAddVersionKey "LegalCopyright" "IrisRS"
 !define MUI_WELCOMEPAGE_TITLE "IrisRS ${VERSION} setup"
 !define MUI_WELCOMEPAGE_TEXT "This installs IrisRS, a video surveillance recorder (NVR), as a Windows service that starts automatically with Windows.$\r$\n$\r$\nEverything it needs is included (ffmpeg and curl) — nothing else has to be installed.$\r$\n$\r$\nIf IrisRS is already installed, it is upgraded: settings, cameras and recordings are kept."
 !define MUI_FINISHPAGE_TITLE "IrisRS is installed and running"
-!define MUI_FINISHPAGE_TEXT "IrisRS runs as the Windows service $\"IrisRS NVR$\" and starts automatically with Windows.$\r$\n$\r$\nWeb interface: https://localhost:8081/ (or https://<this server's address>:8081/ from other computers).$\r$\n$\r$\nSettings and database: C:\ProgramData\IrisRS$\r$\nRecordings (default): C:\irisrs_recordings"
+!define MUI_FINISHPAGE_TEXT "IrisRS runs as the Windows service $\"IrisRS NVR$\" and starts automatically with Windows.$\r$\n$\r$\nWeb interface: https://localhost:8081/ Log in here first and change the default password: until then nobody can log in from other computers (https://<this server's address>:8081/).$\r$\n$\r$\nSettings and database: C:\ProgramData\IrisRS$\r$\nRecordings (default): C:\irisrs_recordings"
 !define MUI_FINISHPAGE_RUN
 !define MUI_FINISHPAGE_RUN_TEXT "Open the IrisRS web interface"
 !define MUI_FINISHPAGE_RUN_FUNCTION OpenWeb
@@ -81,7 +81,13 @@ Section "IrisRS" SecMain
   ; The settings folder holds camera and user passwords and the HTTPS key: only the service
   ; (Local System) and administrators may read it, not every user of this computer.
   DetailPrint "Restricting access to the settings folder..."
-  nsExec::ExecToLog 'icacls "$APPDATA\IrisRS" /inheritance:r /grant:r *S-1-5-18:(OI)(CI)F *S-1-5-32-544:(OI)(CI)F /Q'
+  ; not when the folder is a link (0x400) that another user may have made: this would change the folder
+  ; it points to. The service installation below then refuses or warns.
+  System::Call 'kernel32::GetFileAttributes(t "$APPDATA\IrisRS") i .r1'
+  IntOp $1 $1 & 0x400
+  ${If} $1 = 0
+    nsExec::ExecToLog 'icacls "$APPDATA\IrisRS" /inheritance:r /grant:r *S-1-5-18:(OI)(CI)F *S-1-5-32-544:(OI)(CI)F /Q'
+  ${EndIf}
   DetailPrint "Installing the IrisRS NVR Windows service..."
   nsExec::ExecToLog '"$INSTDIR\irisrs.exe" --install-service "$APPDATA\IrisRS\irisrs.json"'
   Pop $0

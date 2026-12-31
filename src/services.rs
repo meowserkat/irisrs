@@ -76,6 +76,13 @@ pub fn camera_retention(app: &App) {
     }
 }
 
+/// May the clean-up move or delete this file? When the storage folder is a link, or was swapped for one
+/// (`real` is where it was when the clean-up started), only files in the list of recordings: another
+/// Windows user could point the folder at files that aren't ours, and the service may delete anything.
+fn may_clean(app: &App, dir: &std::path::Path, real: &std::path::Path, p: &std::path::Path, listed: bool) -> bool {
+    listed || (util::find_link(dir, &app.recordings_root()).is_none() && util::real_path(p).starts_with(real))
+}
+
 pub fn housekeeping(app: &App) {
     camera_retention(app);
     crate::recordings::prune(app);
@@ -89,6 +96,7 @@ pub fn housekeeping(app: &App) {
         let max_age = f.get("max_age_days").f(0.0) * 86400.0;
         let action = f.get("on_full").s("delete");
         if !f.get("path").is_null() && f.get("path").str().is_none() { continue }
+        let real = util::real_path(&dir);
         // recordings live in <folder>/<camera>/<date>/ — scan recursively
         let mut paths = vec![]; util::walk_files_skip(&dir, 3, &app.other_folders(&name), &mut paths);
         let mut files: Vec<(std::path::PathBuf, u64, i64)> = paths.into_iter().filter_map(|p| {
@@ -108,6 +116,7 @@ pub fn housekeeping(app: &App) {
             let path_s = p.to_string_lossy().to_string();
             let clip = app.db.clips.query(|c| c.get("path").s("") == path_s, 1).pop();
             if clip.as_ref().map(|c| c.get("recording").b(false) || c.get("protected").b(false)).unwrap_or(false) { continue }
+            if !may_clean(app, &dir, &real, &p, clip.is_some()) { failed += 1; why = "the folder is a link to another folder, so only files in the list of recordings are removed; choose the real folder in System settings".into(); continue }
             if let Some(dest) = action.strip_prefix("move:") {
                 // keep the <camera>/<date>/ structure in the destination folder
                 let rel = p.strip_prefix(&dir).map(|r| r.to_path_buf()).unwrap_or_else(|_| p.file_name().unwrap().into());
@@ -125,7 +134,7 @@ pub fn housekeeping(app: &App) {
             total = total.saturating_sub(sz);
         }
         if failed > 0 { app.log(2, "storage", &format!("{}: {failed} old file(s) could not be moved or deleted ({why})", dir.display())); }
-        util::prune_empty_dirs(&dir);
+        if util::find_link(&dir, &app.recordings_root()).is_none() { util::prune_empty_dirs(&dir); }
         for f in app.other_folders(&name) { let _ = std::fs::create_dir_all(f); }
     }
     // thumbnails older than the oldest alert retention, except pictures that cases and bookmarks use
@@ -157,6 +166,7 @@ pub fn disk_guard(app: &App) {
         if free as f64 >= total as f64 * pct / 100.0 { continue }
         let mut need = target.saturating_sub(free);
         let mut files: Vec<(std::path::PathBuf, u64, i64)> = vec![];
+        let real: Vec<_> = dirs.iter().map(|d| (d, util::real_path(d))).collect();
         for d in &dirs { let mut p = vec![]; util::walk_files_skip(d, 3, &app.other_folders("new").into_iter().chain(app.other_folders("stored")).filter(|o| !dirs.contains(o)).collect::<Vec<_>>(), &mut p);
             for x in p { if x.extension().map(|e| e == "mp4").unwrap_or(false) { if let Ok(m) = std::fs::metadata(&x) { let t = m.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map(|d| d.as_secs() as i64).unwrap_or(0); files.push((x, m.len(), t)); } } } }
         files.sort_by_key(|f| f.2); files.dedup_by(|a, b| a.0 == b.0);
@@ -166,9 +176,10 @@ pub fn disk_guard(app: &App) {
             let ps = p.to_string_lossy().to_string();
             let clip = app.db.clips.query(|c| c.get("path").s("") == ps, 1).pop();
             if clip.as_ref().map(|c| c.get("recording").b(false) || c.get("protected").b(false)).unwrap_or(false) { continue }
+            if !real.iter().any(|(d, r)| p.starts_with(d) && may_clean(app, d, r, &p, clip.is_some())) { continue }
             if std::fs::remove_file(&p).is_ok() { if let Some(c) = clip { app.db.clips.delete(c.get("id").i(0)); } need = need.saturating_sub(sz); freed += sz; n += 1; }
         }
-        for d in &dirs { util::prune_empty_dirs(d); }
+        for d in &dirs { if util::find_link(d, &app.recordings_root()).is_none() { util::prune_empty_dirs(d); } }
         let drive = dirs[0].display().to_string();
         if n > 0 { app.log(1, "storage", &format!("drive of {drive} had less than {pct}% free: deleted the {n} oldest recording(s), {:.1} GB", freed as f64 / 1e9)); }
         else { app.log(2, "storage", &format!("drive of {drive} has less than {pct}% free and no recordings can be deleted (other files are filling it)")); }
@@ -202,6 +213,29 @@ pub fn folder_usage_now(app: &App) -> Json {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(windows)]
+    #[test] fn cleanup_does_not_follow_a_link_to_other_files() {
+        let (app, d) = App::for_test();
+        let other = d.join("other"); std::fs::create_dir_all(other.join("sub/empty")).unwrap();
+        let root = d.join("rec"); std::fs::create_dir_all(&root).unwrap();
+        let link = root.join(crate::config::storage_subdir("stored"));
+        assert!(std::process::Command::new("cmd").args(["/c", "mklink", "/J"]).arg(&link).arg(&other).output().unwrap().status.success());
+        let old = |p: &std::path::Path| { std::fs::write(p, b"x").unwrap(); std::fs::File::options().write(true).open(p).unwrap().set_modified(std::time::SystemTime::now() - Duration::from_secs(90 * 86400)).unwrap(); };
+        old(&other.join("private.mp4")); old(&other.join("sub/private.txt")); old(&other.join("clip.mp4"));
+        // recordings of our own are still cleaned up when the owner uses a link on purpose
+        app.db.clips.insert(Json::obj().with("camera", "cam").with("type", "video").with("path", link.join("clip.mp4").to_string_lossy().to_string()).with("end", 1));
+        let real = app.folder("new").join("cam"); std::fs::create_dir_all(&real).unwrap();
+        assert!(std::process::Command::new("cmd").args(["/c", "mklink", "/J"]).arg(real.join("link")).arg(&other).output().unwrap().status.success());
+        housekeeping(&app);
+        assert!(other.join("private.mp4").exists() && other.join("sub/private.txt").exists() && other.join("sub/empty").exists());
+        assert!(!other.join("clip.mp4").exists());
+        assert!(app.db.log.all().iter().any(|l| l.dump().contains("link to another folder")));
+        std::fs::remove_dir(&link).unwrap(); std::fs::remove_dir(real.join("link")).unwrap();
+        // the same file in a real folder is removed
+        std::fs::create_dir(&link).unwrap(); old(&link.join("ours.mp4")); housekeeping(&app);
+        assert!(!link.join("ours.mp4").exists());
+        drop(app); let _ = std::fs::remove_dir_all(d);
+    }
     #[test] fn a_failed_move_keeps_the_recording() {
         let (app, d) = App::for_test();
         std::fs::write(d.join("nas"), b"a file where the folder should be").unwrap();

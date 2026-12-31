@@ -54,6 +54,12 @@ fn cross_site(r: &Request) -> bool {
     ![r.header("host"), r.header("x-forwarded-host")].into_iter().flatten().any(|h| h.eq_ignore_ascii_case(oh))
 }
 
+/// The login every new install starts with.
+fn is_default_login(u: &Json) -> bool { u.get("name").s("") == "admin" && u.get("password").s("") == "admin" }
+/// Everyone knows the default password: it only works in a browser on the server itself, until it is changed.
+fn default_login_blocked(u: &Json, r: &Request) -> bool { is_default_login(u) && (!r.is_local() || cross_site(r)) }
+const DEFAULT_LOGIN_MSG: &str = "the default password only works on the server itself: open https://localhost:8081/ there (with your port), log in and change the password";
+
 /// Camera / file name taken from a URL: letters, digits, space, - _ . only (no folders, no "..").
 fn safe_name(s: &str) -> bool { !s.is_empty() && s.len() <= 128 && !s.starts_with('.') && s.chars().all(|c| c.is_ascii_alphanumeric() || " -_.".contains(c)) }
 
@@ -70,7 +76,7 @@ fn keep_own_session(app: &App, r: &Request, user: &str) {
 
 fn authenticate(app: &App, r: &Request, body: &Json) -> Option<Auth> {
     let mk = |u: &Json| { let role = role_of(u); Auth { user: u.get("name").s(""), role, admin: role == Role::Admin, cams: u.get("cameras").s("*") } };
-    let ok_user = |u: &Json| !u.get("lan_only").b(false) || r.is_lan();
+    let ok_user = |u: &Json| (!u.get("lan_only").b(false) || r.is_lan()) && !default_login_blocked(u, r);
     let ambient_ok = !cross_site(r);
     // session (sent explicitly in the request, or as the browser cookie for same-site requests)
     let sid = body.get("session").str().map(String::from).or_else(|| r.q("session").map(String::from)).or_else(|| if ambient_ok { r.cookie("session") } else { None });
@@ -563,6 +569,7 @@ pub fn json_cmd(app: &Arc<App>, r: &Request, b: &Json) -> Json {
                 for u in app.cfg().get("users").arr() {
                     let expect = util::md5_hex(&format!("{}:{}:{}", u.get("name").s(""), sid, u.get("password").s("")));
                     if same_secret(&expect, resp) && (!u.get("lan_only").b(false) || r.is_lan()) {
+                        if default_login_blocked(u, r) { return fail(DEFAULT_LOGIN_MSG) }
                         note_success(r);
                         ss.insert(sid.to_string(), Session { user: u.get("name").s(""), admin: role_of(u) == Role::Admin, last: util::now(), challenge: false, pw: pw_mark(u) });
                         app.log(0, "web", &format!("user {} logged in from {}", u.get("name").s(""), r.peer));
@@ -579,6 +586,7 @@ pub fn json_cmd(app: &Arc<App>, r: &Request, b: &Json) -> Json {
         // plain username/password convenience
         if let (Some(u), Some(p)) = (b.get("user").str(), b.get("pw").str()) {
             if let Some(us) = find_user(app, u) { if same_secret(&us.get("password").s("\0"), p) && (!us.get("lan_only").b(false) || r.is_lan()) {
+                if default_login_blocked(&us, r) { return fail(DEFAULT_LOGIN_MSG) }
                 note_success(r);
                 let sid = util::rand_hex(24);
                 ss.insert(sid.clone(), Session { user: u.into(), admin: role_of(&us) == Role::Admin, last: util::now(), challenge: false, pw: pw_mark(&us) });
@@ -614,7 +622,7 @@ pub fn json_cmd(app: &Arc<App>, r: &Request, b: &Json) -> Json {
                 .with("clips", app.db.clips.len()).with("alerts", app.db.alerts.len()).with("storage", crate::services::folder_usage(app))
                 .with("profile_names", app.cfg().get("profile_names").clone())
                 .with("user", a.user.as_str()).with("role", a.role.key())
-                .with("default_password", a.admin && app.cfg().get("users").arr().iter().any(|u| u.get("name").s("") == "admin" && u.get("password").s("") == "admin")))
+                .with("default_password", a.admin && app.cfg().get("users").arr().iter().any(is_default_login)))
         }
         "camlist" => {
             let mut out = vec![];
@@ -759,7 +767,7 @@ fn json_cmd_more(app: &Arc<App>, r: &Request, b: &Json, a: &Auth, cmd: &str) -> 
             match crate::security::alarm_action(app, b.get("id").i(0), &b.get("action").s(""), &a.user, &b.get("comment").s("")) { Some(v) => ok(v), None => fail("bad id or action (ack|investigate|close|reopen|forward)") } }
         "raisealarm" => need_admin!({ let id = crate::security::raise_alarm(app, &b.get("camera").s(""), b.get("priority").i(5), &b.get("title").s("Manual alarm"), "manual", 0, &b.get("image").s("")); ok(app.db.alarms.get(id)) }),
         "bookmark" => { let cam = b.get("camera").s(""); if !can_see(&a, &cam) { return fail("forbidden") }
-            let img = std::fs::read(app.live_dir().join(format!("{cam}.jpg"))).ok().map(|j| app.db.save_thumb(&j, &format!("bm_{cam}")));
+            let img = Some(&cam).filter(|c| safe_name(c)).and_then(|c| std::fs::read(app.live_dir().join(format!("{c}.jpg"))).ok()).map(|j| app.db.save_thumb(&j, &format!("bm_{cam}")));
             let t = b.get("time").i(util::now());
             let clip = app.db.clips.query(|c| c.get("camera").s("") == cam && c.get("time").i(0) <= t && (c.get("recording").b(false) || c.get("end").i(0) >= t), 1).pop().map(|c| c.get("id").i(0));
             let id = app.db.bookmarks.insert(Json::obj().with("camera", cam.as_str()).with("time", t).with("text", b.get("text").s("")).with("user", a.user.as_str()).with("image", img).with("clip", clip).with("protected", true));
@@ -1270,7 +1278,7 @@ mod audit_tests {
     use super::*;
     #[test] fn audit_log_has_no_keys_and_stays_small() {
         let (app, d) = App::for_test();
-        let req = Request { method: "POST".into(), path: "/json".into(), query: [("user".to_string(), "admin".to_string()), ("pw".to_string(), "admin".to_string())].into(), headers: Default::default(), body: vec![], peer: "10.0.0.9:5".into(), tls: true };
+        let req = Request { method: "POST".into(), path: "/json".into(), query: [("user".to_string(), "admin".to_string()), ("pw".to_string(), "admin".to_string())].into(), headers: Default::default(), body: vec![], peer: "127.0.0.1:5".into(), tls: true };
         json_cmd(&app, &req, &Json::obj().with("cmd", "tlsupload").with("cert", "CERT").with("key", "PRIVATE").with("pfx", "").with("password", "pfxpass"));
         json_cmd(&app, &req, &Json::obj().with("cmd", "x".repeat(100_000)).with("text", "é".repeat(100_000)));
         let rows = app.db.audit.all();
@@ -1306,10 +1314,33 @@ mod access_tests {
         assert!(can_see_case(&app, &a, &case(&[mine])) && !can_see_case(&app, &a, &case(&[mine, other])) && !can_see_case(&app, &a, &case(&[])));
         drop(app); let _ = std::fs::remove_dir_all(d);
     }
+    #[test] fn default_password_and_proxies() {
+        let (app, d) = App::for_test();
+        let req = |peer: &str, h: &[(&str, &str)]| Request { method: "POST".into(), path: "/json".into(), query: Default::default(), headers: h.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect(), body: vec![], peer: peer.into(), tls: true };
+        let login = |r: &Request, pw: &str| json_cmd(&app, r, &Json::obj().with("cmd", "login").with("user", "admin").with("pw", pw)).get("result").s("");
+        let (here, lan) = (req("127.0.0.1:5", &[("host", "localhost:8081")]), req("192.168.7.7:5", &[]));
+        let proxy = req("127.0.0.1:5", &[("x-forwarded-for", "203.0.113.9")]);
+        assert_eq!(login(&here, "admin"), "success");
+        assert_eq!(login(&req("[::1]:5", &[]), "admin"), "success");
+        let bad = [&lan, &proxy, &req("127.0.0.1:5", &[("host", "evil.example")]), &req("127.0.0.1:5", &[("host", "localhost.evil.example")]), &req("127.0.0.1:5", &[("host", "localhost:8081"), ("origin", "https://evil.example")])];
+        for r in bad { assert_eq!(login(r, "admin"), "fail"); }
+        // the login with a challenge, and a session opened on the server but used elsewhere
+        let sid = json_cmd(&app, &lan, &Json::obj().with("cmd", "login")).get("session").s("");
+        let hash = util::md5_hex(&format!("admin:{sid}:admin"));
+        assert!(json_cmd(&app, &lan, &Json::obj().with("cmd", "login").with("session", sid.as_str()).with("response", hash)).dump().contains("localhost"));
+        let sid = json_cmd(&app, &here, &Json::obj().with("cmd", "login").with("user", "admin").with("pw", "admin")).get("session").s("");
+        let b = Json::obj().with("session", sid);
+        assert!(authenticate(&app, &here, &b).is_some() && authenticate(&app, &lan, &b).is_none());
+        { let mut c = app.cfg.write().unwrap(); let mut us = c.get("users").arr().to_vec(); us[0].set("password", "changed"); c.set("users", us); let mut w = c.get("web").clone(); w.set("lan_no_auth", true); c.set("web", w); }
+        assert_eq!(login(&lan, "changed"), "success");
+        // "no login on the local network" is not for clients behind a proxy
+        assert!(authenticate(&app, &lan, &Json::obj()).is_some() && authenticate(&app, &proxy, &Json::obj()).is_none());
+        drop(app); let _ = std::fs::remove_dir_all(d);
+    }
     #[test] fn a_viewer_cannot_delete_and_failed_saves_are_reported() {
         let (app, d) = App::for_test();
         { let mut c = app.cfg.write().unwrap(); let mut us = c.get("users").arr().to_vec(); us.push(Json::parse(r#"{"name":"view","password":"v","role":"viewer","cameras":"*"}"#).unwrap()); c.set("users", us); }
-        let run = |u: &str, p: &str, b: Json| json_cmd(&app, &Request { method: "POST".into(), path: "/json".into(), query: [("user".to_string(), u.to_string()), ("pw".to_string(), p.to_string())].into(), headers: Default::default(), body: vec![], peer: "10.0.0.8:5".into(), tls: true }, &b);
+        let run = |u: &str, p: &str, b: Json| json_cmd(&app, &Request { method: "POST".into(), path: "/json".into(), query: [("user".to_string(), u.to_string()), ("pw".to_string(), p.to_string())].into(), headers: Default::default(), body: vec![], peer: "127.0.0.1:5".into(), tls: true }, &b);
         let id = app.db.clips.insert(Json::obj().with("camera", "front").with("path", d.join("gone.mp4").to_string_lossy().to_string()));
         let del = Json::obj().with("cmd", "delclip").with("id", id);
         assert_eq!(run("view", "v", del.clone()).get("result").s(""), "fail");

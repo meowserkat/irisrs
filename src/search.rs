@@ -113,7 +113,8 @@ fn hour_ok(q: &Query, ts: i64) -> bool {
 
 /// Run a natural-language search. Results are grouped per event (alert) so one hit per moment.
 pub fn run(app: &App, text: &str, limit: usize) -> Json {
-    let q = parse(app, text, util::now());
+    let text: String = text.chars().take(200).collect(); // a very long text would keep the tables locked
+    let q = parse(app, &text, util::now());
     let mut out: Vec<Json> = vec![];
     let base = |r: &Json| { let t = r.get("time").i(0); t >= q.start && t <= q.end && hour_ok(&q, t) && (q.cameras.is_empty() || q.cameras.contains(&r.get("camera").s("").to_lowercase())) };
     let want_plates = !q.plate.is_empty() || !q.makes.is_empty();
