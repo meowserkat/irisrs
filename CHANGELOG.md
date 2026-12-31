@@ -5,6 +5,24 @@ Every release lists **Added**, **Changed**, **Fixed** and **Known limitations** 
 
 ---
 
+## 0.0.60
+
+### Security fixes
+- **The default login admin / admin now only works on the server itself**, at `https://localhost:8081/`. Before, anyone who could reach the page of a new install could take it over. **If you still use that password, log in on the server and change it**; until then, other computers, and programs that log in from them, are refused. Nothing changes for other passwords.
+- **Visitors that come through a reverse proxy or tunnel no longer count as "on the local network".** With "No login needed on the local network" on, they became administrators, and "local network only" users could log in from outside. IrisRS recognises them by the headers a proxy adds, such as `X-Forwarded-For`. **A proxy that adds none can't be recognised**, so don't combine either setting with one.
+- **A search for a plate with many `*` could crash or freeze IrisRS**, on the Plates page and in Search. Plate searches longer than 64 characters now find nothing, and only the first 200 characters of a search text are used.
+- **Web page scripts.** A crafted link to the single-camera window, or a crafted bookmark, could run code in the browser of the person who opened it, with that person's rights.
+- **Camera addresses.** A hostile device could answer with something other than a network stream and so make ffmpeg open or write files on the server. When a camera is added, only `rtsp`, `rtsps`, `http` and `https` addresses are now accepted from it. An address you type in yourself is not limited.
+- **Other Windows users on the server:**
+  - The storage clean-up could be pointed at other folders with a link (junction) and then deleted files there. In a linked storage folder it now only removes files from IrisRS's own list of recordings, and writes a message to the log about the rest.
+  - A first installation stops if the settings or program folder is a link, or is below one. An upgrade shows a warning and goes on, so recording isn't interrupted.
+  - The installation warns when a folder above the IrisRS folder can be renamed by other Windows users, for example `C:\tools` for `C:\tools\irisrs`.
+
+### Known limitations
+- If you use a link for a storage folder on purpose, old snapshots and other files that aren't in the list of recordings stay there. Choose the real folder in System settings instead.
+
+---
+
 ## 0.0.59
 
 ### Fixed

@@ -189,6 +189,10 @@ fn soap_call(app: &App, url: &str, user: &str, pass: &str, body: &str) -> Result
     Ok(x)
 }
 
+/// A device may only send us to a network stream. Test pictures (lavfi:) and local files, which ffmpeg
+/// can also open and which can write files on this computer, are for addresses typed in by an administrator.
+fn is_stream_address(u: &str) -> bool { u.split_once("://").is_some_and(|(s, _)| ["rtsp", "rtsps", "http", "https"].iter().any(|k| s.eq_ignore_ascii_case(k))) }
+
 /// Ask an ONVIF device for its identity and every stream (profile) with resolution and RTSP URL.
 pub fn onvif_streams(app: &App, host_or_xaddr: &str, user: &str, pass: &str) -> Result<Json, String> {
     let dev = if host_or_xaddr.starts_with("http") { host_or_xaddr.to_string() } else { format!("http://{host_or_xaddr}/onvif/device_service") };
@@ -212,7 +216,7 @@ pub fn onvif_streams(app: &App, host_or_xaddr: &str, user: &str, pass: &str) -> 
         let fps = xml_texts(seg, "FrameRateLimit").first().cloned().unwrap_or_default();
         let body = format!(r#"<GetStreamUri xmlns="http://www.onvif.org/ver10/media/wsdl"><StreamSetup><Stream xmlns="http://www.onvif.org/ver10/schema">RTP-Unicast</Stream><Transport xmlns="http://www.onvif.org/ver10/schema"><Protocol>RTSP</Protocol></Transport></StreamSetup><ProfileToken>{tok}</ProfileToken></GetStreamUri>"#);
         let Ok(su) = soap_call(app, &media, user, pass, &body) else { continue };
-        let Some(uri) = xml_texts(&su, "Uri").into_iter().next().map(|u| unescape(&u)) else { continue };
+        let Some(uri) = xml_texts(&su, "Uri").into_iter().next().map(|u| unescape(&u).trim().to_string()).filter(|u| is_stream_address(u)) else { continue };
         // put credentials into the URL so ffmpeg can authenticate
         let uri = if !user.is_empty() && !uri.contains('@') { uri.replacen("://", &format!("://{}:{}@", crate::util::url_encode(user), crate::util::url_encode(pass)), 1) } else { uri };
         let enc_token = xml_attrs(seg, "VideoEncoderConfiguration", "token").into_iter().next().unwrap_or_default();
@@ -504,6 +508,10 @@ pub fn sanitize_short(s: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test] fn devices_only_give_network_streams() {
+        for u in ["rtsp://10.0.0.5/s1", "RTSPS://cam/x", "http://cam/video.mjpg", "https://cam/v"] { assert!(is_stream_address(u), "{u}"); }
+        for u in ["lavfi:testsrc", "lavfi:movie=a://b", "C:\\x.mp4", "/etc/passwd", "file:///c:/x", "concat:http://a", "rtsp:x", ""] { assert!(!is_stream_address(u), "{u}"); }
+    }
     #[test] fn xml_and_presets() {
         let x = r#"<s:Body><trt:GetProfilesResponse><trt:Profiles token="P1" fixed="true"><tt:Name>main</tt:Name><tt:Resolution><tt:Width>1920</tt:Width><tt:Height>1080</tt:Height></tt:Resolution></trt:Profiles><trt:Profiles token="P2"><tt:Name>sub</tt:Name></trt:Profiles></trt:GetProfilesResponse>"#;
         assert_eq!(xml_attrs(x, "Profiles", "token"), vec!["P1", "P2"]);

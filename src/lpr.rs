@@ -66,6 +66,7 @@ pub fn list_of(app: &App, plate: &str) -> String {
 
 /// Query plate sightings with optional filters.
 pub fn search(app: &App, q: &Json) -> Vec<Json> {
+    if q.get("plate").s("").chars().count() > 64 { return vec![] } // no plate is that long, and comparing it with every row takes long
     let plate = normalize(&q.get("plate").s(""));
     let fuzzy = q.get("fuzzy").i(1) as usize;
     let cam = q.get("camera").s("");
@@ -87,11 +88,19 @@ pub fn search(app: &App, q: &Json) -> Vec<Json> {
 
 pub fn glob(pat: &str, s: &str) -> bool {
     let (p, s): (Vec<char>, Vec<char>) = (pat.chars().filter(|c| c.is_ascii_alphanumeric() || *c == '*' || *c == '?').collect(), s.chars().collect());
-    fn m(p: &[char], s: &[char]) -> bool {
-        match p.first() { None => s.is_empty(), Some('*') => m(&p[1..], s) || (!s.is_empty() && m(p, &s[1..])), Some('?') => !s.is_empty() && m(&p[1..], &s[1..]), Some(c) => s.first() == Some(c) && m(&p[1..], &s[1..]) }
+    // after a mismatch, let the last * take one more character (no recursion: a long pattern must not crash or hang)
+    let (mut i, mut j, mut star) = (0, 0, None);
+    while j < s.len() {
+        if p.get(i) == Some(&'*') { star = Some((i, j)); i += 1; }
+        else if p.get(i) == Some(&'?') || p.get(i) == Some(&s[j]) { i += 1; j += 1; }
+        else if let Some((pi, sj)) = star { star = Some((pi, sj + 1)); i = pi + 1; j = sj + 1; }
+        else { return false }
     }
-    m(&p, &s)
+    p[i..].iter().all(|c| *c == '*')
 }
 
 #[cfg(test)]
-mod tests { use super::*; #[test] fn g() { assert!(glob("AB*3", "ABC123")); assert!(!glob("AB?3", "ABC123")); assert_eq!(normalize("ab-c 123"), "ABC123"); } }
+mod tests { use super::*; #[test] fn g() { assert!(glob("AB*3", "ABC123")); assert!(!glob("AB?3", "ABC123"));
+    for (p, s, r) in [("", "", true), ("*", "", true), ("?", "", false), ("AB", "ABC", false), ("ABC", "AB", false), ("*C*3", "ABC123", true), ("*12", "A1212", true), ("A*1?3*", "ABC123", true), ("*4*", "ABC123", false)] { assert_eq!(glob(p, s), r, "{p} {s}"); }
+    assert!(!glob(&("*".repeat(1_000_000) + "X"), "ABC123")); assert!(!glob(&("*A".repeat(30) + "X"), &"A".repeat(60)));
+    assert_eq!(normalize("ab-c 123"), "ABC123"); } }

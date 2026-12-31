@@ -60,7 +60,7 @@ In Claude Code, `/release` goes through these steps.
 3. Update the server to 0.0.59 when convenient. It matters for exports with files over 512 MB, which had no SHA-256 hash before.
 
 **Known gaps**
-- New installs start with `admin`/`admin`; only a warning asks for a change.
+- New installs start with `admin`/`admin`, which since 0.0.60 only works on the server itself (`default_login_blocked` in `src/web.rs`).
 - Passwords are plain text in `irisrs.json`, because the Blue Iris-style login needs them. Access to the folder is restricted.
 - ffmpeg and CodeProject.AI downloads have no checksum check, including the ffmpeg and curl bundled by the GitHub build.
 - Clients that keep reading very slowly can still hold web connections (limit 512).

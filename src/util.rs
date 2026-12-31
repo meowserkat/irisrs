@@ -203,13 +203,12 @@ pub fn walk_files(dir: &std::path::Path, depth: u32, out: &mut Vec<std::path::Pa
 }
 /// Like walk_files but never descends into any of `skip` (other storage areas nested in the root).
 pub fn walk_files_skip(dir: &std::path::Path, depth: u32, skip: &[std::path::PathBuf], out: &mut Vec<std::path::PathBuf>) {
-    let canon = |p: &std::path::Path| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
-    let skip: Vec<std::path::PathBuf> = skip.iter().map(|p| canon(p)).collect();
+    let skip: Vec<std::path::PathBuf> = skip.iter().map(|p| real_path(p)).collect();
     fn rec(d: &std::path::Path, depth: u32, skip: &[std::path::PathBuf], out: &mut Vec<std::path::PathBuf>) {
         for e in std::fs::read_dir(d).into_iter().flatten().flatten() {
             let p = e.path();
             match e.file_type() {
-                Ok(t) if t.is_dir() && depth > 0 => { let c = std::fs::canonicalize(&p).unwrap_or_else(|_| p.clone()); if !skip.iter().any(|s| *s == c) { rec(&p, depth - 1, skip, out) } }
+                Ok(t) if t.is_dir() && depth > 0 => { let c = real_path(&p); if !skip.iter().any(|s| *s == c) { rec(&p, depth - 1, skip, out) } }
                 Ok(t) if t.is_file() => out.push(p),
                 _ => {}
             }
@@ -217,10 +216,17 @@ pub fn walk_files_skip(dir: &std::path::Path, depth: u32, skip: &[std::path::Pat
     }
     rec(dir, depth, &skip, out)
 }
-/// Remove empty sub-folders (not `root` itself).
+/// The full path with links followed (the path itself when that fails).
+pub fn real_path(p: &std::path::Path) -> std::path::PathBuf { std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf()) }
+/// First link (Windows junction or symbolic link) at `dir` or in the folders above it, up to and including `top`.
+pub fn find_link(dir: &std::path::Path, top: &std::path::Path) -> Option<std::path::PathBuf> {
+    let (dir, top): (std::path::PathBuf, std::path::PathBuf) = (dir.components().collect(), top.components().collect()); // a path ending in \ would be followed
+    let x = dir.ancestors().take_while(|a| **a == *dir || a.starts_with(&top)).find(|a| std::fs::symlink_metadata(a).map(|m| m.file_type().is_symlink()).unwrap_or(false)).map(|a| a.to_path_buf()); x
+}
+/// Remove empty sub-folders (not `root` itself). Links are left alone.
 pub fn prune_empty_dirs(root: &std::path::Path) {
     for e in std::fs::read_dir(root).into_iter().flatten().flatten() {
-        let p = e.path(); if p.is_dir() { prune_empty_dirs(&p); let _ = std::fs::remove_dir(&p); } // remove_dir fails if not empty
+        let p = e.path(); if e.file_type().map(|t| t.is_dir()).unwrap_or(false) { prune_empty_dirs(&p); let _ = std::fs::remove_dir(&p); } // remove_dir fails if not empty
     }
 }
 

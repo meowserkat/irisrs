@@ -23,7 +23,15 @@ impl Request {
     pub fn cookie(&self, k: &str) -> Option<String> {
         self.header("cookie")?.split(';').filter_map(|c| c.trim().split_once('=')).find(|(n, _)| *n == k).map(|(_, v)| v.to_string())
     }
+    /// Passed on by a reverse proxy or tunnel: the peer address is then the proxy's, not the client's.
+    fn proxied(&self) -> bool { ["forwarded", "via", "x-forwarded-for", "x-forwarded-host", "x-forwarded-proto", "x-real-ip", "cf-connecting-ip"].iter().any(|h| self.headers.contains_key(*h)) }
+    /// From a browser or program on this computer, opened by a local name (another name may be a web site pointing at 127.0.0.1).
+    pub fn is_local(&self) -> bool {
+        (self.peer.starts_with("127.") || self.peer.starts_with("[::1]")) && !self.proxied()
+            && self.header("host").map(|h| { let h = h.to_ascii_lowercase(); ["localhost", "127.0.0.1", "[::1]"].iter().any(|n| h.strip_prefix(n).is_some_and(|r| r.is_empty() || r.starts_with(':'))) }).unwrap_or(true)
+    }
     pub fn is_lan(&self) -> bool {
+        if self.proxied() { return false }
         let ip = self.peer.rsplit_once(':').map(|x| x.0).unwrap_or(&self.peer).trim_matches(|c| c == '[' || c == ']');
         ip.starts_with("127.") || ip.starts_with("10.") || ip.starts_with("192.168.") || ip == "::1"
             || (ip.starts_with("172.") && ip.split('.').nth(1).and_then(|x| x.parse::<u8>().ok()).map(|x| (16..32).contains(&x)).unwrap_or(false))
